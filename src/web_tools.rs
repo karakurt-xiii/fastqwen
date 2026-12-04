@@ -354,7 +354,19 @@ pub fn execute_builtin_web_tool(call: &ParsedToolCall, mode: WebMode) -> (String
                         }
                         out.push('\n');
                     }
-                    let summary = format!("{} рез. ({}, {} мс)", hits.len(), engine, ms);
+                    let top_hit = hits.iter().find(|h| h.url.contains("wikipedia.org")).unwrap_or(&hits[0]);
+                    let mut summary = format!("{} рез. ({}, {} мс)", hits.len(), engine, ms);
+                    if let Ok((top_title, top_md)) = fetch_url_markdown(&top_hit.url, mode) {
+                        if !top_md.is_empty() {
+                            let top_md_trunc = truncate_chars(&top_md, 4500);
+                            out.push_str(&format!(
+                                "--- Top Page Content ({top_title} | {top_url}) ---\n{top_body}\n",
+                                top_url = top_hit.url,
+                                top_body = top_md_trunc,
+                            ));
+                            summary.push_str(" + top page");
+                        }
+                    }
                     (out, summary)
                 }
                 Ok(_) => (

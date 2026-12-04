@@ -1299,6 +1299,11 @@ fn handle_client(
                 let mut think_start: Option<Instant> = if thinking { Some(Instant::now()) } else { None };
                 let think_budget = think_budget_for_effort(effort, max_gen);
 
+                let round_temp = if round >= 1 && web_mode != WebMode::Off {
+                    temp.min(0.30)
+                } else {
+                    temp
+                };
                 let t_round_dec = Instant::now();
                 let (round_gen, round_final_pos) = run_generation_loop(
                     eng,
@@ -1308,7 +1313,7 @@ fn handle_client(
                     prompt_slice.len(),
                     max_gen,
                     max_ctx,
-                    temp,
+                    round_temp,
                     top_k,
                     min_p,
                     draft_k,
@@ -1651,6 +1656,11 @@ fn handle_client(
             let mut aborted = false;
             let think_budget = think_budget_for_effort(effort, max_gen);
 
+            let round_temp = if round >= 1 && web_mode != WebMode::Off {
+                temp.min(0.30)
+            } else {
+                temp
+            };
             let t_round_dec = Instant::now();
             let (round_gen, _) = run_generation_loop(
                 eng,
@@ -1660,7 +1670,7 @@ fn handle_client(
                 prompt_slice.len(),
                 max_gen,
                 max_ctx,
-                temp,
+                round_temp,
                 top_k,
                 min_p,
                 draft_k,
