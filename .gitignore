@@ -1,0 +1,31 @@
+# Private user data (NEVER push!)
+fq_chats/
+fg_chats/
+fq_wiki/
+
+# Model weights & large binaries
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# Build artifacts
+target/
+web/node_modules/
+web/dist/
+*.pdb
+*.exe
+*.obj
+*.lib
+*.exp
+
+# Python / OS / Env
+__pycache__/
+*.pyc
+.env
+.env.*
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

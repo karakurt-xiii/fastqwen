@@ -1,0 +1,261 @@
+import type {
+  ChatSessionResponse,
+  ChatSummaryItem,
+  MemoryCard,
+  RecapResponse,
+  StreamCallbacks,
+  TelemetryData,
+} from './types';
+
+async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => res.statusText);
+    throw new Error(`HTTP ${res.status}: ${txt}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getTelemetry: () => jsonReq<TelemetryData>('/api/telemetry'),
+  getWebStatus: () =>
+    jsonReq<{ tor_available: boolean; tor_proxy: string | null; searxng_configured: boolean }>(
+      '/api/web/status',
+    ),
+
+  listWiki: () => jsonReq<import('./types').WikiListResponse>('/api/wiki'),
+  getWikiPage: (slug: string) => jsonReq<import('./types').WikiPage>(`/api/wiki/${encodeURIComponent(slug)}`),
+  saveWikiPage: (slug: string, content: string) =>
+    jsonReq<import('./types').WikiPage>(`/api/wiki/${encodeURIComponent(slug)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  deleteWikiPage: (slug: string) =>
+    jsonReq<{ ok: boolean }>(`/api/wiki/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
+  ingestWiki: (opts: { chat_id?: string; text?: string }) =>
+    jsonReq<import('./types').WikiIngestResponse>('/api/wiki/ingest', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+
+  listChats: () => jsonReq<ChatSummaryItem[]>('/api/chats'),
+
+  createChat: (opts?: {
+    title?: string;
+    system_prompt?: string;
+    auto_recap?: boolean;
+    recap_threshold_pct?: number;
+    temperature?: number;
+    top_k?: number;
+    min_p?: number;
+    reasoning_effort?: string;
+    web_mode?: string;
+  }) =>
+    jsonReq<ChatSessionResponse>('/api/chats', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: opts?.title ?? null,
+        system_prompt: opts?.system_prompt ?? null,
+        auto_recap: opts?.auto_recap ?? null,
+        recap_threshold_pct: opts?.recap_threshold_pct ?? null,
+        temperature: opts?.temperature ?? null,
+        top_k: opts?.top_k ?? null,
+        min_p: opts?.min_p ?? null,
+        reasoning_effort: opts?.reasoning_effort ?? null,
+        web_mode: opts?.web_mode ?? null,
+      }),
+    }),
+
+  getChat: (id: string) => jsonReq<ChatSessionResponse>(`/api/chats/${id}`),
+
+  patchChat: (
+    id: string,
+    patch: {
+      title?: string;
+      system_prompt?: string;
+      auto_recap?: boolean;
+      recap_threshold_pct?: number;
+      recap_summary?: string;
+      temperature?: number;
+      top_k?: number;
+      min_p?: number;
+      reasoning_effort?: string;
+      web_mode?: string;
+    },
+  ) =>
+    jsonReq<ChatSessionResponse>(`/api/chats/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteChat: (id: string) =>
+    jsonReq<{ ok: boolean }>(`/api/chats/${id}`, { method: 'DELETE' }),
+
+  createCard: (
+    chatId: string,
+    card: {
+      category: string;
+      title: string;
+      content: string;
+      keywords: string[];
+      pinned?: boolean;
+    },
+  ) =>
+    jsonReq<MemoryCard>(`/api/chats/${chatId}/cards`, {
+      method: 'POST',
+      body: JSON.stringify(card),
+    }),
+
+  patchCard: (
+    chatId: string,
+    cardId: string,
+    patch: Partial<Pick<MemoryCard, 'category' | 'title' | 'content' | 'keywords' | 'pinned'>>,
+  ) =>
+    jsonReq<MemoryCard>(`/api/chats/${chatId}/cards/${cardId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteCard: (chatId: string, cardId: string) =>
+    jsonReq<{ ok: boolean }>(`/api/chats/${chatId}/cards/${cardId}`, {
+      method: 'DELETE',
+    }),
+
+  deleteMessage: (chatId: string, messageId: string) =>
+    jsonReq<ChatSessionResponse>(`/api/chats/${chatId}/messages/${messageId}`, {
+      method: 'DELETE',
+    }),
+
+  deleteThought: (chatId: string, messageId: string) =>
+    jsonReq<ChatSessionResponse>(`/api/chats/${chatId}/messages/${messageId}/thought`, {
+      method: 'DELETE',
+    }),
+
+  clearAllThoughts: (chatId: string) =>
+    jsonReq<ChatSessionResponse & { cleared_count: number }>(
+      `/api/chats/${chatId}/clear-thoughts`,
+      { method: 'POST' },
+    ),
+
+  triggerRecap: (chatId: string, keepRecent = 2) =>
+    jsonReq<RecapResponse>(`/api/chats/${chatId}/recap`, {
+      method: 'POST',
+      body: JSON.stringify({ keep_recent: keepRecent }),
+    }),
+
+  async sendMessageStream(
+    chatId: string,
+    payload: {
+      content: string;
+      enable_thinking: boolean;
+      reasoning_effort: 'off' | 'low' | 'high' | 'xhigh';
+      temperature: number;
+      top_k: number;
+      min_p: number;
+      web_mode: 'off' | 'fast' | 'tor';
+      max_tokens?: number;
+    },
+    callbacks: StreamCallbacks,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const res = await fetch(`/api/chats/${chatId}/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: payload.content,
+        enable_thinking: payload.enable_thinking,
+        reasoning_effort: payload.reasoning_effort,
+        temperature: payload.temperature,
+        top_k: payload.top_k,
+        min_p: payload.min_p,
+        web_mode: payload.web_mode,
+        max_tokens: payload.max_tokens ?? 24576,
+      }),
+      signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const txt = await res.text().catch(() => res.statusText);
+      throw new Error(`Stream error HTTP ${res.status}: ${txt}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    const dispatchBlock = (block: string) => {
+      let evName = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) {
+          evName = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).trim());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const rawData = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(rawData);
+        switch (evName) {
+          case 'recap_start':
+            callbacks.onRecapStart?.(parsed);
+            break;
+          case 'recap_done':
+            callbacks.onRecapDone?.(parsed);
+            break;
+          case 'rag':
+            callbacks.onRag?.(parsed);
+            break;
+          case 'prefill_done':
+            callbacks.onPrefillDone?.(parsed);
+            break;
+          case 'delta':
+            callbacks.onDelta?.(parsed);
+            break;
+          case 'thought_done':
+            callbacks.onThoughtDone?.(parsed);
+            break;
+          case 'tool_call':
+            callbacks.onToolCall?.(parsed);
+            break;
+          case 'tool_done':
+            callbacks.onToolDone?.(parsed);
+            break;
+          case 'done':
+            callbacks.onDone?.(parsed);
+            break;
+        }
+      } catch {
+        // Ignore malformed SSE fragment
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buffer.indexOf('\n\n')) !== -1) {
+          const chunk = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          if (chunk.trim()) dispatchBlock(chunk);
+        }
+      }
+      if (buffer.trim()) dispatchBlock(buffer);
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') {
+        return;
+      }
+      callbacks.onError?.(err as Error);
+      throw err;
+    }
+  },
+};

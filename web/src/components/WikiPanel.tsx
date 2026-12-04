@@ -1,0 +1,208 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { api } from '../api';
+import type { WikiPage, WikiPageSummary } from '../types';
+import { CheckIcon, PlusIcon, RecapIcon, TrashIcon } from './Icons';
+
+interface WikiPanelProps {
+  chatId?: string;
+  disabled?: boolean;
+}
+
+export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }) => {
+  const [pages, setPages] = useState<WikiPageSummary[]>([]);
+  const [selected, setSelected] = useState<WikiPage | null>(null);
+  const [editContent, setEditContent] = useState('');
+  const [noteText, setNoteText] = useState('');
+  const [addingNote, setAddingNote] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const loadList = useCallback(async () => {
+    try {
+      const res = await api.listWiki();
+      setPages(res.pages);
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  const handleOpenPage = async (slug: string) => {
+    try {
+      const p = await api.getWikiPage(slug);
+      setSelected(p);
+      setEditContent(p.content);
+    } catch {
+      setStatusMsg('Не удалось открыть страницу');
+    }
+  };
+
+  const handleSavePage = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const p = await api.saveWikiPage(selected.slug, editContent);
+      setSelected(p);
+      await loadList();
+      setStatusMsg(`Сохранено: ${p.slug}.md`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeletePage = async (slug: string) => {
+    setBusy(true);
+    try {
+      await api.deleteWikiPage(slug);
+      if (selected?.slug === slug) setSelected(null);
+      await loadList();
+      setStatusMsg(`Удалено: ${slug}.md`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleIngest = async (opts: { chat_id?: string; text?: string }) => {
+    setBusy(true);
+    setStatusMsg('Qwen 4 компилирует знания в fq_wiki/...');
+    try {
+      const res = await api.ingestWiki(opts);
+      setPages(res.pages);
+      setNoteText('');
+      setAddingNote(false);
+      setStatusMsg(
+        res.updated_pages.length > 0
+          ? `Обновлено (${res.elapsed_sec}с): ${res.updated_pages.join(', ')}`
+          : `Готово (${res.elapsed_sec}с), без изменений`,
+      );
+    } catch (e) {
+      setStatusMsg(`Ошибка: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="text-[11px] text-[#8E8A82] leading-relaxed">
+        Глобальная база знаний <span className="font-mono text-[#CFCBC3]">fq_wiki/*.md</span> (LLM Wiki).
+        Релевантные страницы автоматически подтягиваются во все чаты.
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        {chatId && (
+          <button
+            type="button"
+            disabled={disabled || busy}
+            onClick={() => handleIngest({ chat_id: chatId })}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] bg-[#E04F26]/15 border border-[#E04F26]/40 text-[#F5F2EC] hover:bg-[#E04F26]/25 disabled:opacity-40 cursor-pointer"
+          >
+            <RecapIcon size={12} />
+            <span>Компилировать чат в Wiki</span>
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={disabled || busy}
+          onClick={() => setAddingNote((v) => !v)}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] bg-[#1B1B18] border border-white/[0.12] text-[#CFCBC3] hover:text-[#F5F2EC] disabled:opacity-40 cursor-pointer"
+        >
+          <PlusIcon size={12} />
+          <span>Заметка в Wiki</span>
+        </button>
+      </div>
+
+      {statusMsg && (
+        <div className="px-2.5 py-1.5 text-[11px] font-mono bg-[#181816] border border-white/[0.1] text-[#D8D4CC]">
+          {statusMsg}
+        </div>
+      )}
+
+      {addingNote && (
+        <div className="space-y-2 p-2.5 bg-[#151513] border border-white/[0.1]">
+          <textarea
+            rows={4}
+            value={noteText}
+            onChange={(e) => setNoteText(e.target.value)}
+            placeholder="Вставь заметку, факты о проекте или статью — Qwen 4 сама разложит по .md-страницам..."
+            className="w-full bg-[#10100E] border border-white/[0.1] p-2 text-[12px] text-[#F1EEE8] outline-none resize-y"
+          />
+          <button
+            type="button"
+            disabled={disabled || busy || !noteText.trim()}
+            onClick={() => handleIngest({ text: noteText })}
+            className="px-3 py-1 text-[11.5px] bg-[#F5F2EC] text-[#10100E] font-medium disabled:opacity-40 cursor-pointer"
+          >
+            Скомпилировать в Wiki
+          </button>
+        </div>
+      )}
+
+      {selected ? (
+        <div className="space-y-2 p-2.5 bg-[#151513] border border-white/[0.12]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[11.5px] text-[#E04F26]">{selected.slug}.md</span>
+            <button
+              type="button"
+              onClick={() => setSelected(null)}
+              className="text-[11px] text-[#8E8A82] hover:text-[#F5F2EC] cursor-pointer"
+            >
+              ← К списку
+            </button>
+          </div>
+          <textarea
+            rows={12}
+            value={editContent}
+            onChange={(e) => setEditContent(e.target.value)}
+            className="w-full bg-[#10100E] border border-white/[0.1] p-2 font-mono text-[11.5px] leading-relaxed text-[#ECE9E2] outline-none resize-y"
+          />
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleSavePage}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] bg-[#F5F2EC] text-[#10100E] font-medium disabled:opacity-40 cursor-pointer"
+            >
+              <CheckIcon size={12} />
+              <span>Сохранить</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => handleDeletePage(selected.slug)}
+              className="inline-flex items-center gap-1 text-[11.5px] text-[#8E8A82] hover:text-[#E04F26] cursor-pointer"
+            >
+              <TrashIcon size={12} />
+              <span>Удалить</span>
+            </button>
+          </div>
+        </div>
+      ) : pages.length === 0 ? (
+        <div className="p-4 text-center text-[12px] text-[#6B6861] border border-dashed border-white/[0.08]">
+          Пока нет страниц. Нажми «Компилировать чат в Wiki» или добавь заметку.
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          {pages.map((p) => (
+            <div
+              key={p.slug}
+              onClick={() => handleOpenPage(p.slug)}
+              className="p-2.5 bg-[#161614] border border-white/[0.08] hover:border-white/[0.2] cursor-pointer transition-colors"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-medium text-[#F1EEE8] truncate">{p.title}</span>
+                <span className="font-mono text-[10px] text-[#78746C] shrink-0">{p.slug}.md</span>
+              </div>
+              {p.summary && (
+                <div className="mt-1 text-[11px] text-[#8E8A82] line-clamp-2">{p.summary}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
