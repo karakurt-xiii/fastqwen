@@ -89,8 +89,10 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
     try {
       const res = await api.ingestWiki(opts);
       setPages(res.pages);
-      setNoteText('');
-      setAddingNote(false);
+      if (res.updated_pages.length > 0) {
+        setNoteText('');
+        setAddingNote(false);
+      }
       setStatusMsg(
         res.updated_pages.length > 0
           ? `Обновлено (${res.elapsed_sec}с): ${res.updated_pages.join(', ')}`

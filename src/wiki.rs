@@ -101,15 +101,16 @@ impl WikiStore {
     fn sanitize_segment(raw: &str) -> String {
         let mut out = String::with_capacity(raw.len());
         let mut prev_hyphen = false;
-        for c in raw.chars() {
-            let c = c.to_ascii_lowercase();
-            if c.is_ascii_alphanumeric() || c == '_' {
-                out.push(c);
-                prev_hyphen = false;
-            } else if c == '-' || c == ' ' {
-                if !prev_hyphen {
-                    out.push('-');
-                    prev_hyphen = true;
+        for ch in raw.chars() {
+            for c in ch.to_lowercase() {
+                if c.is_alphanumeric() || c == '_' {
+                    out.push(c);
+                    prev_hyphen = false;
+                } else if c == '-' || c == ' ' {
+                    if !prev_hyphen {
+                        out.push('-');
+                        prev_hyphen = true;
+                    }
                 }
             }
         }

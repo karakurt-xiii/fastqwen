@@ -694,7 +694,7 @@ Markdown content...\n\
         ChatMessage { role: "system".to_string(), content: sys_prompt.to_string(), tool_calls: None, reasoning_content: None },
         ChatMessage { role: "user".to_string(), content: user_prompt, tool_calls: None, reasoning_content: None },
     ];
-    let prompt_str = build_qwen4_chat_prompt(&msgs, "low", &[]);
+    let prompt_str = build_qwen4_chat_prompt(&msgs, "off", &[]);
     let prompt_ids = tok.encode(&prompt_str, false);
     let max_ctx = eng.cfg.max_ctx;
     let prompt_len = prompt_ids.len().min(max_ctx.saturating_sub(256));
@@ -702,11 +702,11 @@ Markdown content...\n\
 
     let mut mtp_opt = mtp_head;
     let (next_tok, _) = eng.prefill_cached(prompt_slice, mtp_opt.as_deref_mut())?;
-    let max_gen = 2048usize.min(max_ctx.saturating_sub(prompt_slice.len() + 2));
+    let max_gen = 4096usize.min(max_ctx.saturating_sub(prompt_slice.len() + 2));
 
     let mut utf8_buf = Vec::new();
     let mut out_text = String::new();
-    let mut in_thought = true;
+    let mut in_thought = false;
 
     run_generation_loop(
         eng,
@@ -720,7 +720,7 @@ Markdown content...\n\
         5,
         0.35,
         draft_k,
-        Some(512),
+        None,
         |tid, _, _| {
             if tid == tok.think_start_id {
                 in_thought = true;
@@ -750,6 +750,37 @@ Markdown content...\n\
             wiki.write_page(&slug, &content, "LLM Wiki ingest")?;
             updated_slugs.push(slug);
         }
+    }
+    // Zero-loss fallback: if the model omitted <<<WIKI_PAGE tags, save directly so user's note is NEVER lost!
+    if updated_slugs.is_empty() {
+        let fallback_body = if !out_text.trim().is_empty() {
+            out_text.trim().to_string()
+        } else {
+            source_text.trim().to_string()
+        };
+        let target_folder = source_text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("[Target folder:"))
+            .and_then(|l| l.strip_suffix(']'))
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let first_title = fallback_body
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("[Target folder:"))
+            .unwrap_or("note")
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(36)
+            .collect::<String>();
+        let raw_slug = if target_folder.is_empty() {
+            first_title
+        } else {
+            format!("{}/{}", target_folder, first_title)
+        };
+        let saved = wiki.write_page(&raw_slug, &fallback_body, "LLM Wiki ingest (fallback)")?;
+        updated_slugs.push(saved.slug);
     }
     Ok((updated_slugs, t0.elapsed().as_secs_f64()))
 }
