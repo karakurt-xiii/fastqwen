@@ -10,6 +10,8 @@ interface WikiPanelProps {
 
 export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }) => {
   const [pages, setPages] = useState<WikiPageSummary[]>([]);
+  const [folderFilter, setFolderFilter] = useState<string>('ALL');
+  const [noteFolder, setNoteFolder] = useState<string>('');
   const [selected, setSelected] = useState<WikiPage | null>(null);
   const [editContent, setEditContent] = useState('');
   const [noteText, setNoteText] = useState('');
@@ -123,6 +125,13 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
 
       {addingNote && (
         <div className="space-y-2 p-2.5 bg-[#151513] border border-white/[0.1]">
+          <input
+            type="text"
+            value={noteFolder}
+            onChange={(e) => setNoteFolder(e.target.value)}
+            placeholder="Папка (необязательно, напр. personal или projects)"
+            className="w-full bg-[#10100E] border border-white/[0.1] px-2 py-1.5 text-[11.5px] font-mono text-[#F1EEE8] outline-none"
+          />
           <textarea
             rows={4}
             value={noteText}
@@ -133,13 +142,46 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
           <button
             type="button"
             disabled={disabled || busy || !noteText.trim()}
-            onClick={() => handleIngest({ text: noteText })}
+            onClick={() =>
+              handleIngest({
+                text: noteFolder.trim()
+                  ? `[Target folder: ${noteFolder.trim()}]\n${noteText}`
+                  : noteText,
+              })
+            }
             className="px-3 py-1 text-[11.5px] bg-[#F5F2EC] text-[#10100E] font-medium disabled:opacity-40 cursor-pointer"
           >
             Скомпилировать в Wiki
           </button>
         </div>
       )}
+
+      {!selected && pages.length > 0 && (() => {
+        const folders = Array.from(new Set(pages.map((p) => p.folder || '').filter(Boolean))).sort();
+        if (folders.length === 0) return null;
+        return (
+          <div className="flex flex-wrap gap-1.5">
+            {['ALL', ...folders, '__ROOT__'].map((f) => {
+              const label = f === 'ALL' ? 'Все' : f === '__ROOT__' ? 'Корень' : `/${f}`;
+              const active = folderFilter === f;
+              return (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setFolderFilter(f)}
+                  className={`px-2 py-0.5 text-[11px] font-mono border cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[#E04F26]/20 border-[#E04F26]/50 text-[#F5F2EC]'
+                      : 'bg-[#161614] border-white/[0.08] text-[#8E8A82] hover:text-[#EAE7E1]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       {selected ? (
         <div className="space-y-2 p-2.5 bg-[#151513] border border-white/[0.12]">
@@ -186,7 +228,15 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
         </div>
       ) : (
         <div className="space-y-1.5">
-          {pages.map((p) => (
+          {pages
+            .filter((p) =>
+              folderFilter === 'ALL'
+                ? true
+                : folderFilter === '__ROOT__'
+                  ? !p.folder
+                  : p.folder === folderFilter,
+            )
+            .map((p) => (
             <div
               key={p.slug}
               onClick={() => handleOpenPage(p.slug)}

@@ -160,6 +160,7 @@ export interface StreamCallbacks {
 
 export interface WikiPageSummary {
   slug: string;
+  folder?: string;
   title: string;
   summary: string;
   updated_at: number;
@@ -168,6 +169,7 @@ export interface WikiPageSummary {
 
 export interface WikiPage {
   slug: string;
+  folder?: string;
   title: string;
   content: string;
   updated_at: number;

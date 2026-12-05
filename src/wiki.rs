@@ -13,6 +13,8 @@ const BLOCK_MAX: usize = 6000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WikiPageSummary {
     pub slug: String,
+    #[serde(default)]
+    pub folder: String,
     pub title: String,
     pub summary: String,
     pub updated_at: u64,
@@ -22,6 +24,8 @@ pub struct WikiPageSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WikiPage {
     pub slug: String,
+    #[serde(default)]
+    pub folder: String,
     pub title: String,
     pub content: String,
     pub updated_at: u64,
@@ -94,7 +98,7 @@ fn token_matches(a: &str, b: &str) -> bool {
 }
 
 impl WikiStore {
-    pub fn sanitize_slug(raw: &str) -> String {
+    fn sanitize_segment(raw: &str) -> String {
         let mut out = String::with_capacity(raw.len());
         let mut prev_hyphen = false;
         for c in raw.chars() {
@@ -102,21 +106,40 @@ impl WikiStore {
             if c.is_ascii_alphanumeric() || c == '_' {
                 out.push(c);
                 prev_hyphen = false;
-            } else if c == '-' || c == ' ' || c == '/' {
+            } else if c == '-' || c == ' ' {
                 if !prev_hyphen {
                     out.push('-');
                     prev_hyphen = true;
                 }
             }
         }
-        let mut slug = out.trim_matches('-').to_string();
-        if slug.is_empty() {
-            slug = "note".to_string();
-        }
+        out.trim_matches('-').to_string()
+    }
+
+    pub fn sanitize_slug(raw: &str) -> String {
+        let parts: Vec<String> = raw
+            .replace('\\', "/")
+            .split('/')
+            .map(Self::sanitize_segment)
+            .filter(|s| !s.is_empty() && s != "." && s != "..")
+            .take(2)
+            .collect();
+        let mut slug = if parts.is_empty() {
+            "note".to_string()
+        } else {
+            parts.join("/")
+        };
         if slug == "index" || slug == "log" {
             slug = format!("page-{}", slug);
         }
         slug
+    }
+
+    fn folder_of(slug: &str) -> String {
+        match slug.rsplit_once('/') {
+            Some((dir, _)) => dir.to_string(),
+            None => String::new(),
+        }
     }
 
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self> {
@@ -138,24 +161,36 @@ impl WikiStore {
         self.dir.join(format!("{}.md", slug))
     }
 
-    pub fn list_pages(&self) -> Vec<WikiPageSummary> {
-        let mut out = Vec::new();
-        let rd = match fs::read_dir(&self.dir) {
+    fn collect_pages(&self, dir: &Path, prefix: &str, out: &mut Vec<WikiPageSummary>) {
+        let rd = match fs::read_dir(dir) {
             Ok(rd) => rd,
-            Err(_) => return out,
+            Err(_) => return,
         };
         for entry in rd.flatten() {
             let path = entry.path();
+            if path.is_dir() {
+                if prefix.is_empty() {
+                    if let Some(sub) = path.file_name().and_then(|s| s.to_str()) {
+                        self.collect_pages(&path, sub, out);
+                    }
+                }
+                continue;
+            }
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let name = match path.file_stem().and_then(|s| s.to_str()) {
+            let stem = match path.file_stem().and_then(|s| s.to_str()) {
                 Some(n) => n.to_string(),
                 None => continue,
             };
-            if name == "index" || name == "log" {
+            if prefix.is_empty() && (stem == "index" || stem == "log") {
                 continue;
             }
+            let slug = if prefix.is_empty() {
+                stem
+            } else {
+                format!("{}/{}", prefix, stem)
+            };
             let content = match fs::read_to_string(&path) {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -171,13 +206,19 @@ impl WikiStore {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             out.push(WikiPageSummary {
-                slug: name.clone(),
-                title: title_of(&content, &name),
+                folder: prefix.to_string(),
+                title: title_of(&content, &slug),
                 summary: summary_of(&content),
+                slug,
                 updated_at,
                 bytes: meta.len() as usize,
             });
         }
+    }
+
+    pub fn list_pages(&self) -> Vec<WikiPageSummary> {
+        let mut out = Vec::new();
+        self.collect_pages(&self.dir, "", &mut out);
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.slug.cmp(&b.slug)));
         out
     }
@@ -195,8 +236,10 @@ impl WikiStore {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let title = title_of(&content, &slug);
+        let folder = Self::folder_of(&slug);
         Ok(WikiPage {
             slug,
+            folder,
             title,
             content,
             updated_at,
@@ -206,6 +249,9 @@ impl WikiStore {
     pub fn write_page(&self, slug: &str, content: &str, log_reason: &str) -> Result<WikiPage> {
         let slug = Self::sanitize_slug(slug);
         let path = self.page_path(&slug);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
         self.rebuild_index()?;
         self.append_log(&format!("write {} ({})", slug, log_reason))?;
@@ -217,6 +263,11 @@ impl WikiStore {
         let path = self.page_path(&slug);
         if path.exists() {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            if let Some(parent) = path.parent() {
+                if parent != self.dir {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
         }
         self.rebuild_index()?;
         self.append_log(&format!("delete {}", slug))?;
@@ -388,7 +439,7 @@ mod tests {
     #[test]
     fn test_sanitize_slug_basic() {
         assert_eq!(WikiStore::sanitize_slug("Machine Learning"), "machine-learning");
-        assert_eq!(WikiStore::sanitize_slug("  Rust/Ownership  "), "rust-ownership");
+        assert_eq!(WikiStore::sanitize_slug("  Rust/Ownership  "), "rust/ownership");
         assert_eq!(WikiStore::sanitize_slug("A!!B??"), "ab");
         assert_eq!(WikiStore::sanitize_slug("my_note-1"), "my_note-1");
         assert_eq!(WikiStore::sanitize_slug("///"), "note");
@@ -405,7 +456,7 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].0, "rust-ownership");
         assert_eq!(parsed[0].1, "# Ownership\nBorrowing rules.");
-        assert_eq!(parsed[1].0, "async-await");
+        assert_eq!(parsed[1].0, "async/await");
         assert_eq!(parsed[1].1, "# Async\nAwaiting futures.");
     }
 

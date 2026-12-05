@@ -677,8 +677,8 @@ Rules:\n\
 - Update existing pages when the new source adds facts, decisions, or resolves/corrects contradictions.\n\
 - Create a new page only for a distinct new topic/project/entity.\n\
 - Use [[other-slug]] cross-links where helpful. Keep pages concise, structured, and factual in the language of the source.\n\
-- Output ONLY one or more blocks in this exact format (no extra prose):\n\
-<<<WIKI_PAGE: topic-slug\n\
+- Output ONLY one or more blocks in this exact format (no extra prose; optional folder/slug like personal/punch-cat or projects/fastqwen is encouraged):\n\
+<<<WIKI_PAGE: folder/topic-slug\n\
 # Page Title\n\
 Markdown content...\n\
 >>>END_PAGE";
@@ -985,7 +985,8 @@ fn handle_client(
     }
 
     if let Some(raw_slug) = path.strip_prefix("/api/wiki/") {
-        let slug = raw_slug.trim_matches('/');
+        let decoded = urlencoding::decode(raw_slug).unwrap_or_else(|_| std::borrow::Cow::Borrowed(raw_slug));
+        let slug = decoded.trim_matches('/');
         if !slug.is_empty() {
             if method == "GET" {
                 match wiki.read_page(slug) {

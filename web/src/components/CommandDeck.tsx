@@ -214,8 +214,8 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
           </div>
 
           {/* Quiet minimal bottom controls inside composer */}
-          <div className="px-2 sm:px-3 py-1.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-1.5 select-none">
-            <div className="flex items-center gap-1 sm:gap-1.5">
+          <div className="px-2 sm:px-3 py-1.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1.5 select-none">
+            <div className="flex flex-wrap items-center gap-x-1 gap-y-1 sm:gap-x-1.5 min-w-0">
               {/* 4-level Thinking Effort selector */}
               <div ref={effortWrapRef} className="relative">
                 <button
