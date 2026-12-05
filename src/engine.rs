@@ -782,7 +782,7 @@ impl Qwen4Engine {
         let total_mb = total_b / (1024 * 1024);
         println!("VRAM after dense + {}K KV + states: {} MiB free / {} MiB total", max_ctx / 1024, free_mb, total_mb);
 
-        let reserve_mb = 620 + extra_vram_reserve_mb;
+        let reserve_mb = 950 + extra_vram_reserve_mb;
         let cache_mb = match cache_mb_opt {
             Some(m) => m,
             None => free_mb.saturating_sub(reserve_mb),
@@ -945,7 +945,7 @@ impl Qwen4Engine {
                     None => {
                         let mut p = resume_pos;
                         while p < k {
-                            let chunk_end = (p + 32).min(k);
+                            let chunk_end = (p + 16).min(k);
                             self.forward(&prompt_ids[p..chunk_end], p, false)?;
                             p = chunk_end;
                         }
@@ -966,7 +966,7 @@ impl Qwen4Engine {
                 let mut p = resume_pos;
                 let mut nt = 0i32;
                 while p < prompt_ids.len() {
-                    let chunk_end = (p + 32).min(prompt_ids.len());
+                    let chunk_end = (p + 16).min(prompt_ids.len());
                     let is_last = chunk_end == prompt_ids.len();
                     let logits = self.forward(&prompt_ids[p..chunk_end], p, is_last)?;
                     if is_last {

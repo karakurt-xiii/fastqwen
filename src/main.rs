@@ -7,6 +7,7 @@ mod mtp;
 mod pld;
 mod rag;
 mod server;
+mod sherlock;
 mod tokenizer;
 mod web_tools;
 mod wiki;
@@ -79,9 +80,9 @@ fn cmd_run(
     let gguf = GgufFile::open(model_path)?;
     let tok = QwenTokenizer::from_gguf(&gguf)?;
     let extra_vram_reserve = if use_mtp { 85 } else { 0 };
-    let mut eng = Qwen4Engine::load(&gguf, ctx, 32, cache_mb, extra_vram_reserve)?;
+    let mut eng = Qwen4Engine::load(&gguf, ctx, 16, cache_mb, extra_vram_reserve)?;
     let mut mtp_head = if use_mtp {
-        MtpHead::try_load_adjacent(model_path, ctx, 32)?
+        MtpHead::try_load_adjacent(model_path, ctx, 16)?
     } else {
         None
     };
@@ -265,9 +266,9 @@ fn cmd_bench_needle(
     let gguf = GgufFile::open(model_path)?;
     let tok = QwenTokenizer::from_gguf(&gguf)?;
     let extra_vram_reserve = if use_mtp { 85 } else { 0 };
-    let mut eng = Qwen4Engine::load(&gguf, ctx, 32, cache_mb, extra_vram_reserve)?;
+    let mut eng = Qwen4Engine::load(&gguf, ctx, 16, cache_mb, extra_vram_reserve)?;
     let mut mtp_head = if use_mtp {
-        MtpHead::try_load_adjacent(model_path, ctx, 32)?
+        MtpHead::try_load_adjacent(model_path, ctx, 16)?
     } else {
         None
     };
@@ -375,9 +376,9 @@ fn cmd_serve(
     let gguf = GgufFile::open(model_path)?;
     let tok = QwenTokenizer::from_gguf(&gguf)?;
     let extra_vram_reserve = if use_mtp { 85 } else { 0 };
-    let mut eng = Qwen4Engine::load(&gguf, ctx, 32, cache_mb, extra_vram_reserve)?;
+    let mut eng = Qwen4Engine::load(&gguf, ctx, 16, cache_mb, extra_vram_reserve)?;
     let mut mtp_head = if use_mtp {
-        MtpHead::try_load_adjacent(model_path, ctx, 32)?
+        MtpHead::try_load_adjacent(model_path, ctx, 16)?
     } else {
         None
     };

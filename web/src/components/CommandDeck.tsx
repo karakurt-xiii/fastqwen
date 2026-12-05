@@ -35,6 +35,7 @@ const EFFORT_OPTIONS: { val: ReasoningEffort; label: string; tag: string; hint: 
   { val: 'low', label: 'Low', tag: 'LOW', hint: 'Краткая прикидка' },
   { val: 'high', label: 'High', tag: 'HIGH', hint: 'Глубокий разбор (по умолчанию)' },
   { val: 'xhigh', label: 'XHigh', tag: 'XHIGH', hint: 'Максимальная глубина анализа' },
+  { val: 'sherlock', label: 'Sherlock', tag: 'SHERLOCK', hint: 'ACH анализ + обратное планирование' },
 ];
 
 const TEMP_PRESETS = [
@@ -225,7 +226,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                   }}
                   title="Уровень мышления Qwen 4 (Выкл / Low / High / XHigh)"
                   className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11.5px] border transition-colors cursor-pointer ${
-                    reasoningEffort === 'xhigh'
+                    reasoningEffort === 'xhigh' || reasoningEffort === 'sherlock'
                       ? 'border-[#E04F26]/55 bg-[#241712] text-[#EAE7E1]'
                       : reasoningEffort !== 'off'
                         ? 'border-white/25 bg-[#22221E] text-[#EAE7E1]'
@@ -236,7 +237,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                   <span>Мысли</span>
                   <span
                     className={`font-mono text-[10px] tracking-wider ${
-                      reasoningEffort === 'xhigh'
+                      reasoningEffort === 'xhigh' || reasoningEffort === 'sherlock'
                         ? 'text-[#E04F26]'
                         : reasoningEffort !== 'off'
                           ? 'text-[#BDB8AE]'
@@ -273,7 +274,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                               }}
                               className={`flex items-center justify-between px-2.5 py-1.5 text-left border transition-colors cursor-pointer ${
                                 active
-                                  ? opt.val === 'xhigh'
+                                  ? opt.val === 'xhigh' || opt.val === 'sherlock'
                                     ? 'border-[#E04F26]/70 bg-[#261813] text-[#F5F2EC]'
                                     : 'border-white/35 bg-[#EAE7E1] text-[#111110]'
                                   : 'border-white/[0.06] bg-[#121210] text-[#BDB8AE] hover:text-white hover:border-white/15'
@@ -285,7 +286,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                                 </div>
                                 <div
                                   className={`text-[10px] leading-tight mt-0.5 ${
-                                    active && opt.val !== 'xhigh'
+                                    active && opt.val !== 'xhigh' && opt.val !== 'sherlock'
                                       ? 'text-[#3A3936]'
                                       : 'text-[#78746C]'
                                   }`}
@@ -296,7 +297,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                               <span
                                 className={`font-mono text-[10px] tracking-wider ${
                                   active
-                                    ? opt.val === 'xhigh'
+                                    ? opt.val === 'xhigh' || opt.val === 'sherlock'
                                       ? 'text-[#E04F26] font-semibold'
                                       : 'text-[#111110] font-semibold'
                                     : 'text-[#6E6B64]'

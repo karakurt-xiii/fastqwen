@@ -154,7 +154,7 @@ export const api = {
     payload: {
       content: string;
       enable_thinking: boolean;
-      reasoning_effort: 'off' | 'low' | 'high' | 'xhigh';
+      reasoning_effort: import('./types').ReasoningEffort;
       temperature: number;
       top_k: number;
       min_p: number;

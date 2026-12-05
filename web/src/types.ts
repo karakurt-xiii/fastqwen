@@ -1,5 +1,5 @@
 export type CardCategory = 'FACT' | 'DECISION' | 'CODE' | 'PREF' | 'ENTITY' | string;
-export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
+export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh' | 'sherlock';
 export type WebMode = 'off' | 'fast' | 'tor';
 
 export interface ToolActivity {

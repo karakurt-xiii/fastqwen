@@ -5,6 +5,12 @@ use crate::rag::{
     build_memory_system_block, build_recap_extraction_prompt, now_unix, parse_recap_json,
     retrieve_relevant_cards, ActivatedCard, ChatMsg, ChatSession, ChatStore, MemoryCard,
 };
+use crate::sherlock::{
+    detect_sherlock_phase, extract_clarifying_questions, prompt_analysis_facts,
+    prompt_analysis_falsify, prompt_analysis_final, prompt_analysis_hypotheses,
+    prompt_compress_trace, prompt_plan_final, prompt_plan_macro, prompt_plan_redteam,
+    prompt_plan_tactics, SherlockPhase,
+};
 use crate::tokenizer::QwenTokenizer;
 use crate::web_tools::{
     builtin_web_tools_json, detect_tor_proxy, execute_builtin_web_tool, extract_qwen4_tool_calls,
@@ -292,6 +298,7 @@ fn resolve_effort(enable_thinking: Option<bool>, reasoning_effort: Option<&str>,
             "low" => "low",
             "high" => "high",
             "xhigh" => "xhigh",
+            "sherlock" => "sherlock",
             _ => if default_thinking { "high" } else { "off" },
         };
     }
@@ -745,6 +752,97 @@ Markdown content...\n\
         }
     }
     Ok((updated_slugs, t0.elapsed().as_secs_f64()))
+}
+
+fn run_sherlock_stage(
+    stream: &mut TcpStream,
+    eng: &mut Qwen4Engine,
+    mut mtp_head: Option<&mut MtpHead>,
+    tok: &QwenTokenizer,
+    draft_k: usize,
+    sys_prompt: &str,
+    user_prompt: &str,
+    temp: f32,
+    top_k: i32,
+    min_p: f32,
+    max_gen_cap: usize,
+    stream_as_content: bool,
+    gen_total: &mut usize,
+    decode_secs: &mut f64,
+    aborted: &mut bool,
+) -> Result<String> {
+    let msgs = vec![
+        ChatMessage { role: "system".to_string(), content: sys_prompt.to_string(), tool_calls: None, reasoning_content: None },
+        ChatMessage { role: "user".to_string(), content: user_prompt.to_string(), tool_calls: None, reasoning_content: None },
+    ];
+    let prompt_str = build_qwen4_chat_prompt(&msgs, "off", &[]);
+    let prompt_ids = tok.encode(&prompt_str, false);
+    let max_ctx = eng.cfg.max_ctx;
+    let prompt_len = prompt_ids.len().min(max_ctx.saturating_sub(128));
+    let prompt_slice = &prompt_ids[prompt_ids.len().saturating_sub(prompt_len)..];
+    let max_gen = max_gen_cap.min(max_ctx.saturating_sub(prompt_slice.len() + 2));
+    if max_gen < 16 {
+        return Ok(String::new());
+    }
+    let (next_tok, _) = eng.prefill_cached(prompt_slice, mtp_head.as_deref_mut())?;
+    let mut utf8_buf = Vec::new();
+    let mut out = String::new();
+    let t_dec = Instant::now();
+    let (r_gen, _) = run_generation_loop(
+        eng,
+        mtp_head,
+        tok,
+        next_tok,
+        prompt_slice.len(),
+        max_gen,
+        max_ctx,
+        temp,
+        top_k,
+        min_p,
+        draft_k,
+        None,
+        |tid, cur_gen, cur_pos| {
+            if tid == tok.think_start_id || tid == tok.think_end_id {
+                return true;
+            }
+            utf8_buf.extend_from_slice(&tok.decode_token_bytes(tid));
+            if let Ok(s) = std::str::from_utf8(&utf8_buf) {
+                let piece = s.to_string();
+                utf8_buf.clear();
+                if !piece.is_empty() {
+                    out.push_str(&piece);
+                    let total_g = *gen_total + cur_gen;
+                    let el = (*decode_secs + t_dec.elapsed().as_secs_f64()).max(1e-4);
+                    let data = serde_json::json!({
+                        "reasoning": if stream_as_content { None } else { Some(&piece) },
+                        "content": if stream_as_content { Some(&piece) } else { None },
+                        "tok_s": ((total_g as f64 / el) * 10.0).round() / 10.0,
+                        "gen_tokens": total_g,
+                        "active_tokens": cur_pos + 1,
+                    })
+                    .to_string();
+                    if !send_sse_event(stream, "delta", &data) {
+                        *aborted = true;
+                        return false;
+                    }
+                }
+            }
+            true
+        },
+    );
+    *decode_secs += t_dec.elapsed().as_secs_f64();
+    *gen_total += r_gen;
+    Ok(out)
+}
+
+fn emit_sherlock_header(stream: &mut TcpStream, trace: &mut String, label: &str) {
+    let hdr = format!("\n\n=== {} ===\n", label);
+    trace.push_str(&hdr);
+    let _ = send_sse_event(
+        stream,
+        "delta",
+        &serde_json::json!({ "reasoning": hdr }).to_string(),
+    );
 }
 
 fn handle_client(
@@ -1237,6 +1335,155 @@ fn handle_client(
             let web_mode = WebMode::parse(req.web_mode.as_deref());
             let wiki_block = wiki.build_wiki_system_block(&req.content, 3);
             let mut cur_prompt_str = build_session_prompt(&session, &retrieved, &wiki_block, effort, web_mode);
+
+            if effort == "sherlock" {
+                let t_sh = Instant::now();
+                let mut hist_ctx = String::new();
+                if !session.recap_summary.trim().is_empty() {
+                    hist_ctx.push_str(&format!("Recap:\n{}\n\n", session.recap_summary.trim()));
+                }
+                if !wiki_block.trim().is_empty() {
+                    hist_ctx.push_str(&format!("{}\n\n", wiki_block.trim()));
+                }
+                for m in session.messages.iter().rev().skip(1).take(8).rev() {
+                    if !m.reasoning.trim().is_empty() && m.role == "assistant" {
+                        hist_ctx.push_str(&format!("ASSISTANT_TRACE_RECAP: {}\n", m.reasoning.trim()));
+                    }
+                    hist_ctx.push_str(&format!("{}: {}\n\n", m.role.to_uppercase(), m.content.trim()));
+                }
+
+                let phase = detect_sherlock_phase(&session.messages[..session.messages.len().saturating_sub(1)], &req.content);
+                let mut full_trace = String::new();
+                let mut full_content = String::new();
+                let mut gen_total = 0usize;
+                let mut decode_secs = 0.0f64;
+                let mut aborted = false;
+
+                match phase {
+                    SherlockPhase::Analysis => {
+                        emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock [1/4]: Факты и пробелы");
+                        let (s1, u1) = prompt_analysis_facts(&hist_ctx, &req.content);
+                        let facts = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s1, &u1, 0.25, top_k, min_p, 1536, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                        full_trace.push_str(&facts);
+
+                        if !aborted {
+                            if let Some(questions) = extract_clarifying_questions(&facts) {
+                                let _ = send_sse_event(&mut stream, "thought_done", &serde_json::json!({ "think_ms": t_sh.elapsed().as_millis() as u64 }).to_string());
+                                full_content = questions.clone();
+                                let _ = send_sse_event(&mut stream, "delta", &serde_json::json!({ "content": questions }).to_string());
+                            } else {
+                                emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock [2/4]: Спектр гипотез");
+                                let (s2, u2) = prompt_analysis_hypotheses(&facts, &req.content);
+                                let hyps = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s2, &u2, 0.75, top_k, min_p, 2048, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                                full_trace.push_str(&hyps);
+
+                                if !aborted {
+                                    emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock [3/4]: Отстрел противоречий");
+                                    let (s3, u3) = prompt_analysis_falsify(&facts, &hyps);
+                                    let fals = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s3, &u3, 0.25, top_k, min_p, 2560, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                                    full_trace.push_str(&fals);
+
+                                    if !aborted {
+                                        let _ = send_sse_event(&mut stream, "thought_done", &serde_json::json!({ "think_ms": t_sh.elapsed().as_millis() as u64 }).to_string());
+                                        let (s4, u4) = prompt_analysis_final(&facts, &fals, &req.content);
+                                        full_content = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s4, &u4, 0.45, top_k, min_p, 3072, true, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SherlockPhase::Planning => {
+                        emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock План [1/4]: Макро от обратного");
+                        let (s1, u1) = prompt_plan_macro(&hist_ctx, &req.content);
+                        let macro_out = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s1, &u1, 0.30, top_k, min_p, 2048, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                        full_trace.push_str(&macro_out);
+
+                        if !aborted {
+                            emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock План [2/4]: Тактика и контрходы");
+                            let (s2, u2) = prompt_plan_tactics(&macro_out, &req.content);
+                            let tactics_out = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s2, &u2, 0.50, top_k, min_p, 2560, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                            full_trace.push_str(&tactics_out);
+
+                            if !aborted {
+                                emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock План [3/4]: Разрушение и дерево «а что если»");
+                                let (s3, u3) = prompt_plan_redteam(&macro_out, &tactics_out);
+                                let red_out = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s3, &u3, 0.25, top_k, min_p, 3072, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                                full_trace.push_str(&red_out);
+
+                                if !aborted {
+                                    let _ = send_sse_event(&mut stream, "thought_done", &serde_json::json!({ "think_ms": t_sh.elapsed().as_millis() as u64 }).to_string());
+                                    let (s4, u4) = prompt_plan_final(&macro_out, &red_out, &req.content);
+                                    full_content = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s4, &u4, 0.35, top_k, min_p, 4096, true, &mut gen_total, &mut decode_secs, &mut aborted)?;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Post-answer lossless trace compression (AFTER final answer is already streamed!)
+                let saved_reasoning = if !aborted && full_trace.chars().count() > 1400 {
+                    let (sc, uc) = prompt_compress_trace(&full_trace);
+                    let mut dummy_abort = false;
+                    let mut comp_gen = 0usize;
+                    let mut comp_sec = 0.0f64;
+                    let msgs = vec![
+                        ChatMessage { role: "system".to_string(), content: sc, tool_calls: None, reasoning_content: None },
+                        ChatMessage { role: "user".to_string(), content: uc, tool_calls: None, reasoning_content: None },
+                    ];
+                    let p_str = build_qwen4_chat_prompt(&msgs, "off", &[]);
+                    let p_ids = tok.encode(&p_str, false);
+                    let p_len = p_ids.len().min(max_ctx.saturating_sub(128));
+                    let p_slice = &p_ids[p_ids.len().saturating_sub(p_len)..];
+                    if let Ok((nt, _)) = eng.prefill_cached(p_slice, mtp_head.as_deref_mut()) {
+                        let mut ubuf = Vec::new();
+                        let mut comp = String::new();
+                        let _ = run_generation_loop(eng, mtp_head.as_deref_mut(), tok, nt, p_slice.len(), 600, max_ctx, 0.2, top_k, min_p, draft_k, None, |tid, _, _| {
+                            if tid == tok.think_start_id || tid == tok.think_end_id { return true; }
+                            ubuf.extend_from_slice(&tok.decode_token_bytes(tid));
+                            if let Ok(s) = std::str::from_utf8(&ubuf) { comp.push_str(s); ubuf.clear(); }
+                            true
+                        });
+                        let _ = (&mut dummy_abort, &mut comp_gen, &mut comp_sec);
+                        if !comp.trim().is_empty() { comp } else { full_trace }
+                    } else {
+                        full_trace
+                    }
+                } else {
+                    full_trace
+                };
+
+                let final_tok_s = gen_total as f64 / decode_secs.max(1e-4);
+                let hit_pct = eng.expert_cache.as_ref().map_or(0.0, |c| c.hit_rate_pct());
+                let asst_msg = ChatMsg {
+                    id: format!("msg-a-{}-{}", now_unix(), session.messages.len()),
+                    role: "assistant".to_string(),
+                    content: full_content,
+                    reasoning: saved_reasoning,
+                    archived: false,
+                    tok_s: (final_tok_s * 10.0).round() / 10.0,
+                    gen_tokens: gen_total,
+                    think_ms: t_sh.elapsed().as_millis() as u64,
+                    rag_cards: activated,
+                    timestamp: now_unix(),
+                };
+                session.messages.push(asst_msg.clone());
+                session.updated_at = now_unix();
+                store.save(&session)?;
+                let final_active_toks = estimate_active_tokens(&session, tok);
+                let _ = send_sse_event(
+                    &mut stream,
+                    "done",
+                    &serde_json::json!({
+                        "message": asst_msg,
+                        "active_tokens": final_active_toks,
+                        "max_ctx": max_ctx,
+                        "tok_s": (final_tok_s * 10.0).round() / 10.0,
+                        "vram_hit_pct": (hit_pct * 10.0).round() / 10.0,
+                    })
+                    .to_string(),
+                );
+                return Ok(());
+            }
 
             let mut decode_secs: f64 = 0.0;
             let mut full_content = String::new();

@@ -423,7 +423,7 @@ impl MtpHead {
         let len = prompt_ids.len();
         let hc_bytes = eng.cfg.hc_count * eng.cfg.n_embd * 4;
         let prev_chunk_last_h = CudaBuf::alloc_zero(hc_bytes)?;
-        let h_mtp_batch = CudaBuf::alloc_zero(32 * hc_bytes)?;
+        let h_mtp_batch = CudaBuf::alloc_zero(16 * hc_bytes)?;
 
         if start_pos > 0 {
             unsafe {
@@ -435,7 +435,7 @@ impl MtpHead {
         let mut next_tok = 0i32;
 
         while pos < len {
-            let chunk_end = (pos + 32).min(len);
+            let chunk_end = (pos + 16).min(len);
             let chunk_len = chunk_end - pos;
             let is_last = chunk_end == len;
 
