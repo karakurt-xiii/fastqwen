@@ -3,6 +3,10 @@ import { api } from '../api';
 import type { WikiPage, WikiPageSummary } from '../types';
 import { CheckIcon, PlusIcon, RecapIcon, TrashIcon } from './Icons';
 
+function slugifyFolder(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, '-');
+}
+
 interface WikiPanelProps {
   chatId?: string;
   disabled?: boolean;
@@ -18,6 +22,10 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
   const [addingNote, setAddingNote] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [customFolders, setCustomFolders] = useState<string[]>([]);
+  const [addingFolder, setAddingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [editFolder, setEditFolder] = useState('');
 
   const loadList = useCallback(async () => {
     try {
@@ -37,6 +45,7 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
       const p = await api.getWikiPage(slug);
       setSelected(p);
       setEditContent(p.content);
+      setEditFolder(p.folder || '');
     } catch {
       setStatusMsg('Не удалось открыть страницу');
     }
@@ -46,7 +55,14 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
     if (!selected) return;
     setBusy(true);
     try {
-      const p = await api.saveWikiPage(selected.slug, editContent);
+      const baseSlug = selected.slug.includes('/')
+        ? selected.slug.split('/').pop()!
+        : selected.slug;
+      const targetSlug = editFolder ? `${editFolder}/${baseSlug}` : baseSlug;
+      const p = await api.saveWikiPage(targetSlug, editContent);
+      if (targetSlug !== selected.slug) {
+        await api.deleteWikiPage(selected.slug);
+      }
       setSelected(p);
       await loadList();
       setStatusMsg(`Сохранено: ${p.slug}.md`);
@@ -156,29 +172,78 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
         </div>
       )}
 
-      {!selected && pages.length > 0 && (() => {
-        const folders = Array.from(new Set(pages.map((p) => p.folder || '').filter(Boolean))).sort();
-        if (folders.length === 0) return null;
+      {!selected && (() => {
+        const pageFolders = Array.from(new Set(pages.map((p) => p.folder || '').filter(Boolean)));
+        const allFolders = Array.from(new Set([...pageFolders, ...customFolders])).sort();
         return (
-          <div className="flex flex-wrap gap-1.5">
-            {['ALL', ...folders, '__ROOT__'].map((f) => {
-              const label = f === 'ALL' ? 'Все' : f === '__ROOT__' ? 'Корень' : `/${f}`;
-              const active = folderFilter === f;
-              return (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap gap-1.5 items-center">
+              {['ALL', ...allFolders, '__ROOT__'].map((f) => {
+                const label = f === 'ALL' ? 'Все' : f === '__ROOT__' ? 'Корень' : `/${f}`;
+                const active = folderFilter === f;
+                return (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setFolderFilter(f)}
+                    className={`px-2 py-0.5 text-[11px] font-mono border cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#E04F26]/20 border-[#E04F26]/50 text-[#F5F2EC]'
+                        : 'bg-[#161614] border-white/[0.08] text-[#8E8A82] hover:text-[#EAE7E1]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setAddingFolder((v) => !v)}
+                className="inline-flex items-center gap-0.5 px-2 py-0.5 text-[11px] font-mono border border-dashed border-white/[0.15] text-[#8E8A82] hover:text-[#EAE7E1] cursor-pointer"
+              >
+                <PlusIcon size={10} />
+                <span>Папка</span>
+              </button>
+            </div>
+            {addingFolder && (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newFolderName.trim()) {
+                      const slug = slugifyFolder(newFolderName);
+                      if (slug && !allFolders.includes(slug)) {
+                        setCustomFolders((prev) => [...prev, slug]);
+                        setFolderFilter(slug);
+                      }
+                      setNewFolderName('');
+                      setAddingFolder(false);
+                    }
+                  }}
+                  placeholder="имя-папки"
+                  className="bg-[#10100E] border border-white/[0.1] px-2 py-0.5 text-[11px] font-mono text-[#F1EEE8] outline-none w-32"
+                  autoFocus
+                />
                 <button
-                  key={f}
                   type="button"
-                  onClick={() => setFolderFilter(f)}
-                  className={`px-2 py-0.5 text-[11px] font-mono border cursor-pointer transition-colors ${
-                    active
-                      ? 'bg-[#E04F26]/20 border-[#E04F26]/50 text-[#F5F2EC]'
-                      : 'bg-[#161614] border-white/[0.08] text-[#8E8A82] hover:text-[#EAE7E1]'
-                  }`}
+                  disabled={!newFolderName.trim()}
+                  onClick={() => {
+                    const slug = slugifyFolder(newFolderName);
+                    if (slug && !allFolders.includes(slug)) {
+                      setCustomFolders((prev) => [...prev, slug]);
+                      setFolderFilter(slug);
+                    }
+                    setNewFolderName('');
+                    setAddingFolder(false);
+                  }}
+                  className="px-2 py-0.5 text-[11px] bg-[#F5F2EC] text-[#10100E] font-medium disabled:opacity-40 cursor-pointer"
                 >
-                  {label}
+                  OK
                 </button>
-              );
-            })}
+              </div>
+            )}
           </div>
         );
       })()}
@@ -195,6 +260,13 @@ export const WikiPanel: React.FC<WikiPanelProps> = ({ chatId, disabled = false }
               ← К списку
             </button>
           </div>
+          <input
+            type="text"
+            value={editFolder}
+            onChange={(e) => setEditFolder(e.target.value)}
+            placeholder="Папка (напр. projects или personal)"
+            className="w-full bg-[#10100E] border border-white/[0.1] px-2 py-1.5 text-[11.5px] font-mono text-[#F1EEE8] outline-none"
+          />
           <textarea
             rows={12}
             value={editContent}
