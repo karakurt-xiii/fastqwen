@@ -69,13 +69,28 @@ fn summary_of(content: &str) -> String {
 
 fn tokenize(text: &str) -> Vec<String> {
     text.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .to_lowercase()
         .split_whitespace()
         .filter(|t| t.chars().count() >= 3)
         .map(|t| t.to_string())
         .collect()
+}
+
+fn token_matches(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ac = a.chars().count();
+    let bc = b.chars().count();
+    if ac >= 4 && bc >= 4 {
+        let min_stem = ac.min(bc).min(5);
+        let sa: String = a.chars().take(min_stem).collect();
+        let sb: String = b.chars().take(min_stem).collect();
+        return sa == sb;
+    }
+    false
 }
 
 impl WikiStore {
@@ -259,13 +274,13 @@ impl WikiStore {
             let content_tokens: Vec<String> = tokenize(&page.content);
             let mut score: u32 = 0;
             for qt in &qtokens {
-                if slug_tokens.iter().any(|t| t == qt) {
+                if slug_tokens.iter().any(|t| token_matches(t, qt)) {
                     score += 3;
                 }
-                if title_tokens.iter().any(|t| t == qt) {
+                if title_tokens.iter().any(|t| token_matches(t, qt)) {
                     score += 2;
                 }
-                let hits = content_tokens.iter().filter(|t| *t == qt).count();
+                let hits = content_tokens.iter().filter(|t| token_matches(t, qt)).count();
                 score += hits.min(4) as u32;
             }
             if score > 0 {
@@ -308,7 +323,11 @@ impl WikiStore {
                 break;
             }
         }
-        out.truncate(BLOCK_MAX);
+        let mut safe_end = BLOCK_MAX.min(out.len());
+        while safe_end > 0 && !out.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        out.truncate(safe_end);
         out
     }
 }
