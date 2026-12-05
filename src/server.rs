@@ -1399,6 +1399,11 @@ fn handle_client(
                         full_trace.push_str(&macro_out);
 
                         if !aborted {
+                            if let Some(questions) = extract_clarifying_questions(&macro_out) {
+                                let _ = send_sse_event(&mut stream, "thought_done", &serde_json::json!({ "think_ms": t_sh.elapsed().as_millis() as u64 }).to_string());
+                                full_content = questions.clone();
+                                let _ = send_sse_event(&mut stream, "delta", &serde_json::json!({ "content": questions }).to_string());
+                            } else {
                             emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock План [2/4]: Тактика и контрходы");
                             let (s2, u2) = prompt_plan_tactics(&macro_out, &req.content);
                             let tactics_out = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s2, &u2, 0.50, top_k, min_p, 2560, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
@@ -1415,6 +1420,7 @@ fn handle_client(
                                     let (s4, u4) = prompt_plan_final(&macro_out, &red_out, &req.content);
                                     full_content = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s4, &u4, 0.35, top_k, min_p, 4096, true, &mut gen_total, &mut decode_secs, &mut aborted)?;
                                 }
+                            }
                             }
                         }
                     }

@@ -148,7 +148,10 @@ pub fn prompt_plan_macro(history_ctx: &str, user_input: &str) -> (String, String
          Find any viable path that respects ONLY the user's stated constraints.\n\n\
          Context:\n{history_ctx}\n\n\
          Instructions:\n\
-         1. Fix the end goal explicitly.\n\
+         0. First check if critical planning context is missing (e.g. what real leverage/resources/skills the user has, or what they are strictly NOT willing to do). If critical info is missing and not already in Context, output ONLY:\n\
+         NEEDS_INFO:\n\
+         followed by 2–3 short, concrete questions in the user's language (always including what they are NOT willing to do) and stop.\n\
+         1. Otherwise, fix the end goal explicitly.\n\
          2. List hard negative constraints (what the user is NOT willing to do).\n\
          3. Reverse-engineer the macro strategy BACKWARD from goal to start:\n\
          - What conditions must hold right before the goal?\n\
