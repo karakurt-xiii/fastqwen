@@ -51,6 +51,8 @@ pub struct ChatMsg {
     pub think_ms: u64,
     #[serde(default)]
     pub rag_cards: Vec<ActivatedCard>,
+    #[serde(default)]
+    pub original_en: String,
     pub timestamp: u64,
 }
 
@@ -84,6 +86,8 @@ pub struct ChatSession {
     pub reasoning_effort: String,
     #[serde(default = "default_web_mode")]
     pub web_mode: String,
+    #[serde(default)]
+    pub translate_mode: bool,
 }
 
 fn default_threshold() -> u32 {
@@ -186,6 +190,7 @@ impl ChatStore {
             min_p: default_min_p(),
             reasoning_effort: default_effort(),
             web_mode: default_web_mode(),
+            translate_mode: false,
         };
         self.save(&session)?;
         Ok(session)

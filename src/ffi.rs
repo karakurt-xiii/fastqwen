@@ -254,6 +254,30 @@ extern "C" {
     );
     pub fn fg_alloc_aligned(bytes: usize) -> *mut c_void;
     pub fn fg_free_aligned(ptr: *mut c_void);
+    pub fn fq_cuda_dflash_rmsnorm(
+        x: *const f32, w: *const f32, y: *mut f32, n_embd: i32, batch: i32, eps: f32, stream: *mut c_void,
+    );
+    pub fn fq_cuda_dflash_conv_prepare(
+        coeffs: *const f32, x: *const f32, base: *const f32, y: *mut f32, d1_out: *mut f32,
+        batch: i32, block_size: i32, h: i32, n_groups: i32, stream: *mut c_void,
+    );
+    pub fn fq_cuda_dflash_conv_finish_add_rmsnorm(
+        x: *const f32, d1: *const f32, base: *const f32, residual: *const f32, w: *const f32,
+        y_norm: *mut f32, res_out: *mut f32, batch: i32, block_size: i32, h: i32, n_groups: i32, eps: f32, stream: *mut c_void,
+    );
+    pub fn fq_cuda_dflash_qk_norm_rope(
+        q: *mut f32, k: *mut f32, v: *const f32, q_nw: *const f32, k_nw: *const f32,
+        k_cache: *mut f32, v_cache: *mut f32, start_pos: i32, window: i32, batch: i32, eps: f32, rope_theta: f32, stream: *mut c_void,
+    );
+    pub fn fq_cuda_dflash_gqa_attn(
+        q: *const f32, k_blk: *const f32, v_blk: *const f32,
+        k_cache: *const f32, v_cache: *const f32, out: *mut f32,
+        ctx_start: i32, ctx_end: i32, window: i32, block_len: i32, stream: *mut c_void,
+    );
+    pub fn fq_cuda_dflash_silu_mul(gate: *const f32, up: *const f32, out: *mut f32, n: i32, stream: *mut c_void);
+    pub fn fq_cuda_dflash_row_topk16(
+        logits: *const f32, out_ids: *mut i32, out_vals: *mut f32, n_vocab: i32, batch: i32, stream: *mut c_void,
+    );
 }
 
 pub struct CudaBuf {

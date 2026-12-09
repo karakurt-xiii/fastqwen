@@ -132,16 +132,16 @@ pub struct StepInputMapped {
     pub ple_emb: [f32; 2048],   // CPU looks up 16 Engram heads here in parallel with Layer 0!
 }
 
-/// Mapped host/device per-step inputs for Batched-Doorbell MTP Verification (B = 2..=4)!
+/// Mapped host/device per-step inputs for Batched-Doorbell MTP/DFlash2 Verification (B = 2..=8)!
 #[repr(C)]
 pub struct VerifyStepMapped {
-    pub ctrl: [[u32; 4]; 4],        // per-batch [seq, temp_bits, rng_seed, 0]
-    pub positions: [i32; 4],        // [start_pos, start_pos+1, ...]
-    pub out_toks: [i32; 4],         // GPU sampler writes target predictions here!
+    pub ctrl: [[u32; 4]; 8],        // per-batch [seq, temp_bits, rng_seed, samp_ctrl]
+    pub positions: [i32; 8],        // [start_pos, start_pos+1, ...]
+    pub out_toks: [i32; 8],         // GPU sampler writes target predictions here!
     pub ple_ready: u32,             // CPU writes `seq` once B parallel NVMe Engram lookups finish!
     pub _pad: [i32; 7],
-    pub tok_emb: [f32; 4 * 2048],
-    pub ple_emb: [f32; 4 * 2048],
+    pub tok_emb: [f32; 8 * 2048],
+    pub ple_emb: [f32; 8 * 2048],
 }
 
 /// Saved recurrent snapshot for multi-turn hybrid prefix cache (in System RAM, ~63 MB).
@@ -254,7 +254,8 @@ pub struct Qwen4Engine {
     pub d_verify_step: *mut VerifyStepMapped,
     pub graph_verify: *mut c_void,
     pub graph_verify_b: usize,
-    pub graph_commit: [*mut c_void; 4], // captured 31-kernel GDN+PLE commit graphs for n_accepted = 1..=4!
+    pub graph_commit: [*mut c_void; 8], // captured 31-kernel GDN+PLE commit graphs for n_accepted = 1..=8!
+    pub d_aux_hidden: CudaBuf,          // [5, max_batch, 2048] F32 tapped at target layers [19, 23, 27, 31, 35] for DFlash2!
 
     // Sequence token history (for PLE n-gram hashing + KV/SSM prefix cache)
     pub token_history: Vec<i32>,
@@ -604,7 +605,7 @@ impl Qwen4Engine {
                     ple_norm_conv: upload_raw(gguf, &mut file, &p("ple_norm_conv.weight"))?,
                     ple_conv1d: upload_raw(gguf, &mut file, &p("ple_conv1d.weight"))?,
                     ple_conv_hist: CudaBuf::alloc_zero(9 * hc_count * n_embd * 4)?,
-                    saved_ple_nc: CudaBuf::alloc_zero(4 * hc_count * n_embd * 4)?,
+                    saved_ple_nc: CudaBuf::alloc_zero(8 * hc_count * n_embd * 4)?,
                 })
             } else {
                 None
@@ -621,11 +622,11 @@ impl Qwen4Engine {
                     ssm_out: upload_weight(gguf, &mut file, &p("ssm_out.weight"))?,
                     conv_hist: CudaBuf::alloc_zero(3 * 8192 * 4)?,
                     ssm_state: CudaBuf::alloc_zero(32 * 128 * 128 * 4)?,
-                    saved_qkvz: CudaBuf::alloc_zero(4 * 12288 * 4)?,
-                    saved_k: CudaBuf::alloc_zero(4 * 2048 * 4)?,
-                    saved_v: CudaBuf::alloc_zero(4 * 4096 * 4)?,
-                    saved_g: CudaBuf::alloc_zero(4 * 32 * 4)?,
-                    saved_beta: CudaBuf::alloc_zero(4 * 32 * 4)?,
+                    saved_qkvz: CudaBuf::alloc_zero(8 * 12288 * 4)?,
+                    saved_k: CudaBuf::alloc_zero(8 * 2048 * 4)?,
+                    saved_v: CudaBuf::alloc_zero(8 * 4096 * 4)?,
+                    saved_g: CudaBuf::alloc_zero(8 * 32 * 4)?,
+                    saved_beta: CudaBuf::alloc_zero(8 * 32 * 4)?,
                 })
             } else {
                 AttnBranch::Qsa(QsaLayerWeights {
@@ -737,6 +738,7 @@ impl Qwen4Engine {
         let d_shexp_g = CudaBuf::alloc(max_batch * 4)?;
         let d_logits = CudaBuf::alloc(max_batch * n_vocab * 4)?;
         let d_slot_table = CudaBuf::alloc_zero(n_layer * N_EXPERTS * 4)?;
+        let d_aux_hidden = CudaBuf::alloc_zero(5 * max_batch * n_embd * 4)?;
 
         let h_positions = PinnedBuf::alloc(max_batch * 4)?;
         let h_tok_emb = PinnedBuf::alloc(max_batch * n_embd * 4)?;
@@ -821,7 +823,8 @@ impl Qwen4Engine {
             h_step_in, d_step_in, graph_doorbell: std::ptr::null_mut(), slot_table_dirty: true,
             h_batch_doorbell, d_batch_doorbell, batch_doorbell_stride, batch_doorbell_seq: 0,
             h_verify_step, d_verify_step, graph_verify: std::ptr::null_mut(), graph_verify_b: 0,
-            graph_commit: [std::ptr::null_mut(); 4],
+            graph_commit: [std::ptr::null_mut(); 8],
+            d_aux_hidden,
             token_history: Vec::with_capacity(max_ctx),
             saved_snapshot: None,
             rng_state: 0x9E37_79B9_7F4A_7C15,
@@ -1164,6 +1167,10 @@ impl Qwen4Engine {
                 fq_cuda_hc_down_silu_split(self.d_hc_lo_inj.as_f32(), self.d_hc_lo.as_f32(), self.d_hc_inject.as_f32(), hc_lr as i32, hc as i32, batch as i32, st);
                 fg_cuda_gemv(layer.hc_attn_up.qtype, layer.hc_attn_up.buf.ptr, self.d_hc_lo.as_f32(), self.d_hc_gate.as_f32(), layer.hc_attn_up.out_dim, layer.hc_attn_up.in_dim, batch as i32, st);
                 fq_cuda_hc_pre_gated(self.d_hc_xn.as_f32(), self.d_hc_gate.as_f32(), self.d_cur.as_f32(), n_embd as i32, hc as i32, batch as i32, st);
+                if let Some(tap_idx) = [19usize, 23, 27, 31, 35].iter().position(|&tl| tl == l) {
+                    let dst = (self.d_aux_hidden.ptr as *mut u8).add(tap_idx * batch * n_embd * 4) as *mut c_void;
+                    fg_cuda_memcpy_d2d_async(dst, self.d_cur.ptr, batch * n_embd * 4, st);
+                }
             }
 
             // 2. Token Mixer (GDN or QSA)
@@ -1224,6 +1231,10 @@ impl Qwen4Engine {
                 fq_cuda_hc_down_silu_split(self.d_hc_lo_inj.as_f32(), self.d_hc_lo.as_f32(), self.d_hc_inject.as_f32(), hc_lr as i32, hc as i32, batch as i32, st);
                 fg_cuda_gemv(layer.hc_ffn_up.qtype, layer.hc_ffn_up.buf.ptr, self.d_hc_lo.as_f32(), self.d_hc_gate.as_f32(), layer.hc_ffn_up.out_dim, layer.hc_ffn_up.in_dim, batch as i32, st);
                 fq_cuda_hc_pre_gated(self.d_hc_xn.as_f32(), self.d_hc_gate.as_f32(), self.d_cur.as_f32(), n_embd as i32, hc as i32, batch as i32, st);
+                if let Some(tap_idx) = [19usize, 23, 27, 31, 35].iter().position(|&tl| tl == l) {
+                    let dst = (self.d_aux_hidden.ptr as *mut u8).add(tap_idx * batch * n_embd * 4) as *mut c_void;
+                    fg_cuda_memcpy_d2d_async(dst, self.d_cur.ptr, batch * n_embd * 4, st);
+                }
             }
 
             // 4. Router + Shared Expert (GPU) + Hot/Cold MoE Hybrid Split
@@ -1651,7 +1662,7 @@ impl Qwen4Engine {
     /// Capture Full-Model 40-Layer Batched-Doorbell CUDA Graph for MTP Speculative Verification (`batch = 2..=4`)!
     /// Leaves GDN/PLE recurrent states untouched (`commit_state = 0`) and records per-layer replay buffers + `h_trunk[0..batch]` in `d_res_hc`!
     fn capture_verify_graph(&mut self, batch: usize) {
-        assert!((2..=4).contains(&batch));
+        assert!((2..=8).contains(&batch));
         if !self.graph_verify.is_null() {
             unsafe { fg_cuda_graph_destroy(self.graph_verify) };
             self.graph_verify = std::ptr::null_mut();
@@ -1706,6 +1717,11 @@ impl Qwen4Engine {
                     self.d_hc_xn.as_f32(), self.d_hc_lo.as_f32(), self.d_hc_inject.as_f32(), self.d_cur.as_f32(),
                     n_embd as i32, hc as i32, hc_lr as i32, b, eps, st,
                 );
+                // Tap target auxiliary hidden states [19, 23, 27, 31, 35] for DFlash2!
+                if let Some(tap_idx) = [19usize, 23, 27, 31, 35].iter().position(|&tl| tl == l) {
+                    let dst = (self.d_aux_hidden.ptr as *mut u8).add(tap_idx * batch * n_embd * 4) as *mut c_void;
+                    fg_cuda_memcpy_d2d_async(dst, self.d_cur.ptr, batch * n_embd * 4, st);
+                }
                 fq_cuda_quantize_q81(self.d_cur.as_f32(), self.d_cur_q81.ptr, n_embd as i32, b, st);
 
                 // Token Mixer (GDN with commit_state=0 writing directly to per-layer saved_* buffers, or QSA!)
@@ -1850,9 +1866,9 @@ impl Qwen4Engine {
         temperature: f32,
         top_k: i32,
         min_p: f32,
-    ) -> [i32; 4] {
+    ) -> [i32; 8] {
         let batch = tokens.len();
-        assert!((2..=4).contains(&batch));
+        assert!((2..=8).contains(&batch));
 
         self.sync_slot_table_if_dirty();
         if self.graph_verify.is_null() || self.graph_verify_b != batch {
@@ -1922,7 +1938,7 @@ impl Qwen4Engine {
             let layer = &self.layers[l];
             let mut n_hot = 0i32;
             let mut n_cold = 0i32;
-            let mut all_eids = [-1i32; 32];
+            let mut all_eids = [-1i32; 64];
             let mut wait_us = 0.0f64;
             let mut work_us = 0.0f64;
             unsafe {
@@ -1990,9 +2006,9 @@ impl Qwen4Engine {
         preds
     }
 
-    /// Zero-copy exact commit of `n_accepted` (`1..=4`) tokens to PLE + 30 GDN recurrent states via Captured CUDA Graph (0.02 ms CPU)!
+    /// Zero-copy exact commit of `n_accepted` (`1..=8`) tokens to PLE + 30 GDN recurrent states via Captured CUDA Graph (0.02 ms CPU)!
     pub fn commit_verify_states(&mut self, start_pos: usize, n_accepted: usize) {
-        assert!((1..=4).contains(&n_accepted));
+        assert!((1..=8).contains(&n_accepted));
         let idx = n_accepted - 1;
         let st = self.stream;
 

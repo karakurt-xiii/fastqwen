@@ -36,6 +36,7 @@ export function App() {
   const [input, setInput] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('high');
   const [webMode, setWebMode] = useState<WebMode>('fast');
+  const [translateMode, setTranslateMode] = useState(false);
   const [torAvailable, setTorAvailable] = useState(false);
   const [temperature, setTemperature] = useState(0.85);
   const [topK, setTopK] = useState(5);
@@ -181,6 +182,7 @@ export function App() {
           if (typeof loaded.session.min_p === 'number') setMinP(loaded.session.min_p);
           if (loaded.session.reasoning_effort) setReasoningEffort(loaded.session.reasoning_effort);
           if (loaded.session.web_mode) setWebMode(loaded.session.web_mode);
+          setTranslateMode(Boolean(loaded.session.translate_mode));
           const lastAsst = [...loaded.session.messages].reverse().find((m) => m.role === 'assistant');
           setActivatedCards(lastAsst?.rag_cards ?? []);
         } else {
@@ -212,6 +214,7 @@ export function App() {
         if (typeof res.session.min_p === 'number') setMinP(res.session.min_p);
         if (res.session.reasoning_effort) setReasoningEffort(res.session.reasoning_effort);
         if (res.session.web_mode) setWebMode(res.session.web_mode);
+        setTranslateMode(Boolean(res.session.translate_mode));
         const lastAsst = [...res.session.messages].reverse().find((m) => m.role === 'assistant');
         setActivatedCards(lastAsst?.rag_cards ?? []);
         window.setTimeout(() => scrollToBottom(false), 30);
@@ -497,6 +500,7 @@ export function App() {
             top_k: topK,
             min_p: minP,
             web_mode: webMode,
+          translate_mode: translateMode,
             max_tokens: 24576,
           },
           {
@@ -607,6 +611,7 @@ export function App() {
       isRecapping,
       reasoningEffort,
       webMode,
+      translateMode,
       temperature,
       topK,
       minP,
@@ -868,6 +873,11 @@ export function App() {
             onChangeWebMode={(v) => {
               setWebMode(v);
               if (session) void api.patchChat(session.id, { web_mode: v }).catch(() => {});
+            }}
+            translateMode={translateMode}
+            onChangeTranslateMode={(v) => {
+              setTranslateMode(v);
+              if (session) void api.patchChat(session.id, { translate_mode: v }).catch(() => {});
             }}
             torAvailable={torAvailable}
             temperature={temperature}

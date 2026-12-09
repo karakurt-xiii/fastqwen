@@ -56,6 +56,7 @@ export const api = {
     min_p?: number;
     reasoning_effort?: string;
     web_mode?: string;
+    translate_mode?: boolean;
   }) =>
     jsonReq<ChatSessionResponse>('/api/chats', {
       method: 'POST',
@@ -69,6 +70,7 @@ export const api = {
         min_p: opts?.min_p ?? null,
         reasoning_effort: opts?.reasoning_effort ?? null,
         web_mode: opts?.web_mode ?? null,
+        translate_mode: opts?.translate_mode ?? null,
       }),
     }),
 
@@ -87,6 +89,7 @@ export const api = {
       min_p?: number;
       reasoning_effort?: string;
       web_mode?: string;
+      translate_mode?: boolean;
     },
   ) =>
     jsonReq<ChatSessionResponse>(`/api/chats/${id}`, {
@@ -159,6 +162,7 @@ export const api = {
       top_k: number;
       min_p: number;
       web_mode: 'off' | 'fast' | 'tor';
+      translate_mode?: boolean;
       max_tokens?: number;
     },
     callbacks: StreamCallbacks,
@@ -175,6 +179,7 @@ export const api = {
         top_k: payload.top_k,
         min_p: payload.min_p,
         web_mode: payload.web_mode,
+        translate_mode: payload.translate_mode ?? false,
         max_tokens: payload.max_tokens ?? 24576,
       }),
       signal,
@@ -227,6 +232,9 @@ export const api = {
             break;
           case 'tool_done':
             callbacks.onToolDone?.(parsed);
+            break;
+          case 'translate_status':
+            callbacks.onTranslateStatus?.(parsed);
             break;
           case 'done':
             callbacks.onDone?.(parsed);

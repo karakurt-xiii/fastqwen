@@ -7,7 +7,7 @@
 ///
 /// Returns the number of draft tokens written into `out[..k]`.
 pub fn lookup_draft_tokens(history: &[i32], anchor_tok: i32, max_draft: usize, out: &mut [i32]) -> usize {
-    let cap = out.len().min(3);
+    let cap = out.len().min(7);
     if cap == 0 || history.len() < 3 {
         return 0;
     }

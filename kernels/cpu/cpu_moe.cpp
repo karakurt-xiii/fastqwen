@@ -642,11 +642,11 @@ struct alignas(64) FqBatchDoorbellCpu {
     int32_t batch;
     int32_t n_hot;
     int32_t n_cold;
-    int32_t all_eids[4 * 8];
-    int32_t cold_ids[4 * 8];
-    float   cold_weights[4 * 8];
-    float   x_in[4 * 2048];
-    float   cold_out[4 * 2048];
+    int32_t all_eids[8 * 8];
+    int32_t cold_ids[8 * 8];
+    float   cold_weights[8 * 8];
+    float   x_in[8 * 2048];
+    float   cold_out[8 * 2048];
 };
 
 void fg_cpu_doorbell_run_layer_batch(

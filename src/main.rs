@@ -1,4 +1,5 @@
 mod cache;
+mod dflash2;
 mod engine;
 mod engram;
 mod ffi;
@@ -9,6 +10,7 @@ mod rag;
 mod server;
 mod sherlock;
 mod tokenizer;
+mod translator;
 mod web_tools;
 mod wiki;
 
@@ -482,6 +484,78 @@ fn main() -> Result<()> {
                 i += 1;
             }
             cmd_bench_needle(&model, target_tokens, ctx, cache_mb, use_mtp, draft_k)?;
+        }
+        "bench-dflash" => {
+            let mut model = DEFAULT_MODEL.to_string();
+            let mut draft_k = 7usize;
+            let mut max_tokens = 128usize;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--model" => { i += 1; model = args[i].clone(); }
+                    "--draft-k" => { i += 1; draft_k = args[i].parse()?; }
+                    "-n" | "--max-tokens" => { i += 1; max_tokens = args[i].parse()?; }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let gguf = GgufFile::open(&model)?;
+            let tok = QwenTokenizer::from_gguf(&gguf)?;
+            let mut eng = Qwen4Engine::load(&gguf, 65536, 16, None, 340)?;
+            let mut df = dflash2::DFlash2Drafter::try_load("models/dflash2/qwen4_dflash2.fqdf")?
+                .ok_or_else(|| anyhow::anyhow!("Missing models/dflash2/qwen4_dflash2.fqdf"))?;
+            let prompt = tok.format_chat_prompt(
+                "Write a complete Rust implementation of an LRU cache with O(1) get and put operations and unit tests.",
+                "off",
+                None,
+            );
+            let prompt_ids = tok.encode(&prompt, false);
+            let mut p = 0usize;
+            let mut next_tok = 0i32;
+            while p < prompt_ids.len() {
+                let end = (p + 16).min(prompt_ids.len());
+                let is_last = end == prompt_ids.len();
+                let logits = eng.forward(&prompt_ids[p..end], p, is_last)?;
+                if is_last {
+                    next_tok = sample_argmax(logits);
+                }
+                df.ingest_target_hidden(&eng, p, end - p, end - p);
+                p = end;
+            }
+            eng.warmup_cache_from_prefill();
+            let t0 = Instant::now();
+            let mut pos = prompt_ids.len();
+            let mut gen = 0usize;
+            let mut out_bytes = Vec::new();
+            'df_loop: while gen < max_tokens {
+                if next_tok == tok.eos_id || next_tok == tok.im_end_id || next_tok == tok.pad_id {
+                    break;
+                }
+                out_bytes.extend_from_slice(&tok.decode_token_bytes(next_tok));
+                gen += 1;
+                if gen >= max_tokens || pos + draft_k + 2 >= 65536 {
+                    break;
+                }
+                let (acc, next_a) = df.speculative_step(&mut eng, next_tok, pos, draft_k, 0.0, 1, 0.0);
+                pos += acc.len() + 1;
+                for t in acc {
+                    if t == tok.eos_id || t == tok.im_end_id || t == tok.pad_id {
+                        break 'df_loop;
+                    }
+                    out_bytes.extend_from_slice(&tok.decode_token_bytes(t));
+                    gen += 1;
+                    if gen >= max_tokens {
+                        break 'df_loop;
+                    }
+                }
+                next_tok = next_a;
+            }
+            let dt = t0.elapsed().as_secs_f64().max(1e-6);
+            println!("--- DFlash2 Output ---\n{}", String::from_utf8_lossy(&out_bytes));
+            println!(
+                "=== DFlash2 (K={}, B={}): {} tok in {:.2}s ({:.2} tok/s) | AL={:.2} | cycles={} ===",
+                draft_k, draft_k + 1, gen, dt, gen as f64 / dt, df.avg_acceptance_len(), df.verify_cycles
+            );
         }
         "web-test" => {
             let mut query = String::new();

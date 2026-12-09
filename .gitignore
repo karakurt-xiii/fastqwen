@@ -2,6 +2,8 @@
 fq_chats/
 fg_chats/
 fq_wiki/
+models/
+translator/
 
 # Model weights & large binaries
 *.gguf

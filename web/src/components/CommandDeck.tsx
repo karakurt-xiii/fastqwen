@@ -14,6 +14,8 @@ interface CommandDeckProps {
   onChangeReasoningEffort: (e: ReasoningEffort) => void;
   webMode: WebMode;
   onChangeWebMode: (m: WebMode) => void;
+  translateMode: boolean;
+  onChangeTranslateMode: (v: boolean) => void;
   torAvailable: boolean;
   temperature: number;
   onChangeTemperature: (t: number) => void;
@@ -66,6 +68,8 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
   onChangeReasoningEffort,
   webMode,
   onChangeWebMode,
+  translateMode,
+  onChangeTranslateMode,
   torAvailable,
   temperature,
   onChangeTemperature,
@@ -413,6 +417,20 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                   )}
                 </AnimatePresence>
               </div>
+
+              {/* RU↔EN Literary Translator toggle */}
+              <button
+                type="button"
+                onClick={() => onChangeTranslateMode(!translateMode)}
+                title="Локальный переводчик RU↔EN (0 MB VRAM): Qwen 4 думает и отвечает на чистом английском, затем ответ переводится на живой русский"
+                className={`inline-flex items-center gap-1 h-7 px-2 text-[11.5px] border transition-colors cursor-pointer select-none ${
+                  translateMode
+                    ? 'border-[#3FB950]/50 bg-[#152418] text-[#8CE99A]'
+                    : 'border-transparent text-[#78746C] hover:text-[#BDB8AE]'
+                }`}
+              >
+                <span className="font-mono text-[10.5px]">RU↔EN</span>
+              </button>
 
               {/* System prompt shortcut */}
               <button

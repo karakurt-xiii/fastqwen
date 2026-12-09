@@ -39,6 +39,7 @@ export interface ChatMsg {
   gen_tokens: number;
   think_ms: number;
   rag_cards: ActivatedCard[];
+  original_en?: string;
   timestamp: number;
 }
 
@@ -59,6 +60,7 @@ export interface ChatSession {
   min_p?: number;
   reasoning_effort?: ReasoningEffort;
   web_mode?: WebMode;
+  translate_mode?: boolean;
 }
 
 export interface ChatSummaryItem {
@@ -148,6 +150,7 @@ export interface StreamCallbacks {
     summary: string;
     elapsed_ms: number;
   }) => void;
+  onTranslateStatus?: (data: { stage: 'ru_to_en' | 'en_to_ru' }) => void;
   onDone?: (data: {
     message: ChatMsg;
     active_tokens: number;

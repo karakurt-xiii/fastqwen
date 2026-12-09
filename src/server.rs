@@ -12,6 +12,7 @@ use crate::sherlock::{
     prompt_plan_tactics, SherlockPhase,
 };
 use crate::tokenizer::QwenTokenizer;
+use crate::translator::TranslatorClient;
 use crate::web_tools::{
     builtin_web_tools_json, detect_tor_proxy, execute_builtin_web_tool, extract_qwen4_tool_calls,
     render_qwen4_assistant_tool_calls, render_qwen4_tools_block, tool_call_target_label, WebMode,
@@ -74,6 +75,8 @@ struct OpenAiChatReq {
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     web_mode: Option<String>,
+    #[serde(default)]
+    translate_mode: Option<bool>,
 }
 
 fn default_max_tokens() -> usize {
@@ -100,6 +103,8 @@ struct CreateChatReq {
     reasoning_effort: Option<String>,
     #[serde(default)]
     web_mode: Option<String>,
+    #[serde(default)]
+    translate_mode: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +129,8 @@ struct PatchChatReq {
     reasoning_effort: Option<String>,
     #[serde(default)]
     web_mode: Option<String>,
+    #[serde(default)]
+    translate_mode: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +173,8 @@ struct SendMessageReq {
     min_p: Option<f32>,
     #[serde(default)]
     web_mode: Option<String>,
+    #[serde(default)]
+    translate_mode: Option<bool>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
 }
@@ -883,6 +892,7 @@ fn handle_client(
     tok: &QwenTokenizer,
     store: &ChatStore,
     wiki: &WikiStore,
+    translator: &TranslatorClient,
     web_dist: &Path,
     default_thinking: bool,
     draft_k: usize,
@@ -1065,6 +1075,7 @@ fn handle_client(
         if let Some(p) = req.min_p { session.min_p = p; changed = true; }
         if let Some(e) = req.reasoning_effort { session.reasoning_effort = e; changed = true; }
         if let Some(w) = req.web_mode { session.web_mode = w; changed = true; }
+        if let Some(tm) = req.translate_mode { session.translate_mode = tm; changed = true; }
         if changed {
             store.save(&session)?;
         }
@@ -1119,6 +1130,7 @@ fn handle_client(
             if let Some(p) = req.min_p { session.min_p = p; }
             if let Some(e) = req.reasoning_effort { session.reasoning_effort = e; }
             if let Some(w) = req.web_mode { session.web_mode = w; }
+            if let Some(tm) = req.translate_mode { session.translate_mode = tm; }
             session.updated_at = now_unix();
             store.save(&session)?;
             let active_tokens = estimate_active_tokens(&session, tok);
@@ -1281,11 +1293,13 @@ fn handle_client(
             let top_k = req.top_k.unwrap_or(session.top_k);
             let min_p = req.min_p.unwrap_or(session.min_p);
             let web_mode_str = req.web_mode.as_deref().unwrap_or(&session.web_mode).to_string();
+            let translate_mode = req.translate_mode.unwrap_or(session.translate_mode);
             session.temperature = temp;
             session.top_k = top_k;
             session.min_p = min_p;
             session.reasoning_effort = effort.to_string();
             session.web_mode = web_mode_str;
+            session.translate_mode = translate_mode;
 
             let ts = now_unix();
             let user_msg = ChatMsg {
@@ -1298,6 +1312,7 @@ fn handle_client(
                 gen_tokens: 0,
                 think_ms: 0,
                 rag_cards: Vec::new(),
+                original_en: String::new(),
                 timestamp: ts,
             };
             if session.messages.is_empty() && session.title == "NEW SESSION" {
@@ -1366,7 +1381,33 @@ fn handle_client(
 
             let web_mode = WebMode::parse(req.web_mode.as_deref());
             let wiki_block = wiki.build_wiki_system_block(&req.content, 3);
-            let mut cur_prompt_str = build_session_prompt(&session, &retrieved, &wiki_block, effort, web_mode);
+            let use_translate = translate_mode && translator.is_available();
+            let prompt_session = if use_translate {
+                let _ = send_sse_event(
+                    &mut stream,
+                    "translate_status",
+                    r#"{"stage":"ru_to_en"}"#,
+                );
+                let mut ps = session.clone();
+                if let Ok(en_q) = translator.translate_ru_to_en(&req.content) {
+                    if let Some(last_u) = ps.messages.last_mut() {
+                        last_u.content = en_q;
+                    }
+                }
+                for m in &mut ps.messages {
+                    if m.role == "assistant" && !m.original_en.is_empty() {
+                        m.content = m.original_en.clone();
+                    }
+                }
+                if !ps.system_prompt.is_empty() {
+                    ps.system_prompt.push('\n');
+                }
+                ps.system_prompt.push_str("Respond in clear, natural, idiomatic English.");
+                ps
+            } else {
+                session.clone()
+            };
+            let mut cur_prompt_str = build_session_prompt(&prompt_session, &retrieved, &wiki_block, effort, web_mode);
 
             if effort == "sherlock" {
                 let t_sh = Instant::now();
@@ -1492,16 +1533,29 @@ fn handle_client(
 
                 let final_tok_s = gen_total as f64 / decode_secs.max(1e-4);
                 let hit_pct = eng.expert_cache.as_ref().map_or(0.0, |c| c.hit_rate_pct());
+                let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
+                    let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
+                    match translator.translate_en_to_ru(&full_content) {
+                        Ok(ru) => (ru, full_content),
+                        Err(e) => {
+                            eprintln!("[translator] EN->RU failed: {}", e);
+                            (full_content, String::new())
+                        }
+                    }
+                } else {
+                    (full_content, String::new())
+                };
                 let asst_msg = ChatMsg {
                     id: format!("msg-a-{}-{}", now_unix(), session.messages.len()),
                     role: "assistant".to_string(),
-                    content: full_content,
+                    content: final_content,
                     reasoning: saved_reasoning,
                     archived: false,
                     tok_s: (final_tok_s * 10.0).round() / 10.0,
                     gen_tokens: gen_total,
                     think_ms: t_sh.elapsed().as_millis() as u64,
                     rag_cards: activated,
+                    original_en: final_en,
                     timestamp: now_unix(),
                 };
                 session.messages.push(asst_msg.clone());
@@ -1800,16 +1854,30 @@ fn handle_client(
             let final_tok_s = gen_count_total as f64 / dec_s;
             let hit_pct = eng.expert_cache.as_ref().map_or(0.0, |c| c.hit_rate_pct());
 
+            let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
+                let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
+                match translator.translate_en_to_ru(&full_content) {
+                    Ok(ru) => (ru, full_content),
+                    Err(e) => {
+                        eprintln!("[translator] EN->RU failed: {}", e);
+                        (full_content, String::new())
+                    }
+                }
+            } else {
+                (full_content, String::new())
+            };
+
             let asst_msg = ChatMsg {
                 id: format!("msg-a-{}-{}", now_unix(), session.messages.len()),
                 role: "assistant".to_string(),
-                content: full_content,
+                content: final_content,
                 reasoning: full_reasoning,
                 archived: false,
                 tok_s: (final_tok_s * 10.0).round() / 10.0,
                 gen_tokens: gen_count_total,
                 think_ms,
                 rag_cards: activated,
+                original_en: final_en,
                 timestamp: now_unix(),
             };
             session.messages.push(asst_msg.clone());
@@ -2255,6 +2323,7 @@ pub fn run_http_server(
 ) -> Result<()> {
     let store = ChatStore::open("fq_chats")?;
     let wiki = WikiStore::open("fq_wiki")?;
+    let translator = TranslatorClient::new(".");
     let web_dist = PathBuf::from("web").join("dist");
     let bind_addr = format!("0.0.0.0:{}", port);
     let listener = TcpListener::bind(&bind_addr)?;
@@ -2283,6 +2352,7 @@ pub fn run_http_server(
                     tok,
                     &store,
                     &wiki,
+                    &translator,
                     &web_dist,
                     default_thinking,
                     draft_k,

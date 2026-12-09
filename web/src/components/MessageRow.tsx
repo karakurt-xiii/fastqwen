@@ -16,7 +16,9 @@ interface MessageRowProps {
 export const MessageRow: React.FC<MessageRowProps> = React.memo(
   ({ msg, disabled = false, onClickRagBadge, onDeleteMessage, onDeleteThought }) => {
     const [copied, setCopied] = useState(false);
+    const [showEn, setShowEn] = useState(false);
     const isUser = msg.role === 'user';
+    const displayContent = showEn && msg.original_en ? msg.original_en : msg.content;
 
     const copyContent = () => {
       const fallbackCopy = () => {
@@ -87,7 +89,7 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
           />
         )}
 
-        <ChromaticMarkdown content={msg.content} />
+        <ChromaticMarkdown content={displayContent} />
 
         {/* Quiet footer metadata — subtle until hovered */}
         <div className="mt-3 flex flex-wrap items-center gap-3.5 text-[11.5px] text-[#66635C] opacity-70 group-hover:opacity-100 transition-opacity select-none">
@@ -99,6 +101,21 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
             {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
             <span>{copied ? 'Скопировано' : 'Копировать'}</span>
           </button>
+
+          {msg.original_en && (
+            <button
+              type="button"
+              onClick={() => setShowEn((v) => !v)}
+              title="Переключить между русским переводом и оригиналом Qwen 4 на английском"
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[10.5px] font-mono transition-colors cursor-pointer ${
+                showEn
+                  ? 'border-[#3FB950]/50 text-[#3FB950] bg-[#3FB950]/10'
+                  : 'border-white/[0.12] text-[#9A968E] hover:text-[#EAE7E1]'
+              }`}
+            >
+              <span>{showEn ? 'RU' : 'EN'}</span>
+            </button>
+          )}
 
           {onDeleteMessage && !disabled && (
             <button

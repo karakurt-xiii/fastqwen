@@ -752,9 +752,9 @@ __global__ void hc_up_pre_gated_q80_batch_kernel(
     const int g = lane >> 3;   // 0..3
     const int t = lane & 7;    // 0..7
 
-    int32_t x0[4], x1[4];
-    float xd0[4], xd1[4];
-    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int32_t x0[8], x1[8];
+    float xd0[8], xd1[8];
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int b = 0; b < batch; ++b) {
         const block_q8_1_gpu* lb = LOQ + (size_t)b * nb;
         x0[b] = *((const int32_t*)(lb[g].qs + t * 4));
@@ -2464,11 +2464,11 @@ struct alignas(64) FqBatchDoorbell {
     int32_t batch;
     int32_t n_hot;
     int32_t n_cold;
-    int32_t all_eids[4 * 8];
-    int32_t cold_ids[4 * 8];
-    float   cold_weights[4 * 8];
-    float   x_in[4 * 2048];
-    float   cold_out[4 * 2048];
+    int32_t all_eids[8 * 8];
+    int32_t cold_ids[8 * 8];
+    float   cold_weights[8 * 8];
+    float   x_in[8 * 2048];
+    float   cold_out[8 * 2048];
 };
 
 __device__ __forceinline__ void block_parallel_top8_256(
@@ -4151,6 +4151,337 @@ size_t fg_batch_doorbell_layer_stride() {
 
 size_t fg_doorbell_layer_stride() {
     return sizeof(FqLayerDoorbell);
+}
+
+// ============================================================================
+// 11. DFlash2 Block-Diffusion Speculative Drafter Kernels
+// ============================================================================
+__global__ void dflash_rmsnorm_kernel(
+    const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+    int n_embd, float eps
+) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* xr = x + (size_t)row * n_embd;
+    float* yr = y + (size_t)row * n_embd;
+    float ss = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    __shared__ float s_sum[8];
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xFFFFFFFFu, ss, off);
+    if ((tid & 31) == 0) s_sum[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float v = (tid < (blockDim.x >> 5)) ? s_sum[tid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFu, v, off);
+        if (tid == 0) s_sum[0] = rsqrtf(v / (float)n_embd + eps);
+    }
+    __syncthreads();
+    float rstd = s_sum[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        yr[i] = xr[i] * rstd * w[i];
+    }
+}
+
+__global__ void dflash_conv_prepare_kernel(
+    const float* __restrict__ coeffs, // [batch, 512] = [side 0..2, tap 0..2, g 0..128]
+    const float* __restrict__ x,      // [batch, H]
+    const float* __restrict__ base,   // [2, H] (side 0)
+    float* __restrict__ y,            // [batch, H]
+    float* __restrict__ d1_out,       // [batch, 2, G]
+    int block_size, int h, int n_groups
+) {
+    int t = blockIdx.x;
+    int c = threadIdx.x + blockIdx.y * blockDim.x;
+    if (c >= h) return;
+    int gs = h / n_groups;
+    int g = c / gs;
+    int nc = 4 * n_groups;
+    int pos = t % block_size;
+    float acc = 0.0f;
+    for (int j = 0; j < 2; ++j) {
+        float d0 = coeffs[(size_t)t * nc + j * n_groups + g];
+        float d1 = coeffs[(size_t)t * nc + (2 + j) * n_groups + g];
+        if ((c % gs) == 0) d1_out[((size_t)t * 2 + j) * n_groups + g] = d1;
+        if (pos >= j) {
+            float coef = base[(size_t)j * h + c] + d0;
+            acc += coef * x[(size_t)(t - j) * h + c];
+        }
+    }
+    y[(size_t)t * h + c] = acc;
+}
+
+__global__ void dflash_conv_finish_add_rmsnorm_kernel(
+    const float* __restrict__ x,        // [batch, H]
+    const float* __restrict__ d1,       // [batch, 2, G]
+    const float* __restrict__ base,     // [2, H] (side 1)
+    const float* __restrict__ residual, // [batch, H]
+    const float* __restrict__ w,        // [H]
+    float* __restrict__ y_norm,         // [batch, H]
+    float* __restrict__ res_out,        // [batch, H]
+    int block_size, int h, int n_groups, float eps
+) {
+    int t = blockIdx.x;
+    int tid = threadIdx.x;
+    int gs = h / n_groups;
+    int pos = t % block_size;
+    float ss = 0.0f;
+    for (int c = tid; c < h; c += blockDim.x) {
+        int g = c / gs;
+        float acc = 0.0f;
+        for (int j = 0; j < 2; ++j) {
+            if (pos >= j) {
+                float d = d1[((size_t)t * 2 + j) * n_groups + g];
+                float coef = base[(size_t)j * h + c] + d;
+                acc += coef * x[(size_t)(t - j) * h + c];
+            }
+        }
+        float s = acc + residual[(size_t)t * h + c];
+        res_out[(size_t)t * h + c] = s;
+        ss += s * s;
+    }
+    __shared__ float s_sum[8];
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xFFFFFFFFu, ss, off);
+    if ((tid & 31) == 0) s_sum[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float v = (tid < (blockDim.x >> 5)) ? s_sum[tid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFu, v, off);
+        if (tid == 0) s_sum[0] = rsqrtf(v / (float)h + eps);
+    }
+    __syncthreads();
+    float rstd = s_sum[0];
+    for (int c = tid; c < h; c += blockDim.x) {
+        y_norm[(size_t)t * h + c] = res_out[(size_t)t * h + c] * rstd * w[c];
+    }
+}
+
+__global__ void dflash_qk_norm_rope_kernel(
+    float* __restrict__ q,          // [batch, 16, 128] or nullptr
+    float* __restrict__ k,          // [batch, 2, 128]
+    const float* __restrict__ v,    // [batch, 2, 128] or nullptr
+    const float* __restrict__ q_nw, // [128] or nullptr
+    const float* __restrict__ k_nw, // [128]
+    float* __restrict__ k_cache,    // [window, 2, 128] or nullptr
+    float* __restrict__ v_cache,    // [window, 2, 128] or nullptr
+    int start_pos, int window, int batch, float eps, float rope_theta
+) {
+    int b = blockIdx.x;
+    int h = blockIdx.y; // 0..16 for Q (when q!=nullptr), 16..18 for K
+    int tid = threadIdx.x; // 0..128
+    if (b >= batch) return;
+    int pos = start_pos + b;
+    bool is_q = (h < 16);
+    if (is_q && !q) return;
+    int head_idx = is_q ? h : (h - 16);
+    float* ptr = is_q ? (q + ((size_t)b * 16 + head_idx) * 128) : (k + ((size_t)b * 2 + head_idx) * 128);
+    const float* nw = is_q ? q_nw : k_nw;
+
+    float val = ptr[tid];
+    float ss = val * val;
+    __shared__ float s_buf[4];
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xFFFFFFFFu, ss, off);
+    if ((tid & 31) == 0) s_buf[tid >> 5] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_buf[0] + s_buf[1] + s_buf[2] + s_buf[3];
+        s_buf[0] = rsqrtf(tot / 128.0f + eps);
+    }
+    __syncthreads();
+    __shared__ float s_x[128];
+    s_x[tid] = val * s_buf[0] * nw[tid];
+    __syncthreads();
+
+    // NeoX RoPE (half-split: 0..64 paired with 64..128)
+    int half = 64;
+    int i = tid % half;
+    float freq = powf(rope_theta, -2.0f * (float)i / 128.0f);
+    float ang = (float)pos * freq;
+    float cs = cosf(ang), sn = sinf(ang);
+    float x0 = s_x[i], x1 = s_x[i + half];
+    float out_v = (tid < half) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+    ptr[tid] = out_v;
+
+    if (!is_q && k_cache && v_cache && v) {
+        int slot = pos % window;
+        size_t coff = ((size_t)slot * 2 + head_idx) * 128 + tid;
+        k_cache[coff] = out_v;
+        v_cache[coff] = v[((size_t)b * 2 + head_idx) * 128 + tid];
+    }
+}
+
+__global__ void dflash_gqa_attn_kernel(
+    const float* __restrict__ q,       // [block_len, 16, 128]
+    const float* __restrict__ k_blk,   // [block_len, 2, 128]
+    const float* __restrict__ v_blk,   // [block_len, 2, 128]
+    const float* __restrict__ k_cache, // [window, 2, 128]
+    const float* __restrict__ v_cache, // [window, 2, 128]
+    float* __restrict__ out,           // [block_len, 16, 128]
+    int ctx_start, int ctx_end, int window, int block_len
+) {
+    int bi = blockIdx.x;
+    int qh = blockIdx.y; // 0..16
+    int tid = threadIdx.x; // 0..128
+    int kvh = qh >> 3; // 16Q / 2KV = 8
+    const float* qp = q + ((size_t)bi * 16 + qh) * 128;
+    float qv = qp[tid];
+    float scale = rsqrtf(128.0f);
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc = 0.0f;
+    __shared__ float s_red[4];
+
+    int ctx_len = ctx_end - ctx_start;
+    int total_k = ctx_len + block_len;
+    for (int ki = 0; ki < total_k; ++ki) {
+        const float* kp;
+        const float* vp;
+        if (ki < ctx_len) {
+            int slot = (ctx_start + ki) % window;
+            size_t off = ((size_t)slot * 2 + kvh) * 128;
+            kp = k_cache + off;
+            vp = v_cache + off;
+        } else {
+            int bj = ki - ctx_len;
+            size_t off = ((size_t)bj * 2 + kvh) * 128;
+            kp = k_blk + off;
+            vp = v_blk + off;
+        }
+        float dot = qv * kp[tid];
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        if ((tid & 31) == 0) s_red[tid >> 5] = dot;
+        __syncthreads();
+        if (tid == 0) s_red[0] = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) * scale;
+        __syncthreads();
+        float sc = s_red[0];
+        float m_new = fmaxf(m_max, sc);
+        float alpha = expf(m_max - m_new);
+        float p = expf(sc - m_new);
+        l_sum = l_sum * alpha + p;
+        acc = acc * alpha + p * vp[tid];
+        m_max = m_new;
+    }
+    out[((size_t)bi * 16 + qh) * 128 + tid] = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
+}
+
+__global__ void dflash_silu_mul_kernel(const float* gate, const float* up, float* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+__global__ void dflash_row_topk16_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ out_ids, float* __restrict__ out_vals,
+    int n_vocab
+) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x; // 0..256
+    const float* lr = logits + (size_t)row * n_vocab;
+
+    float top_v[16];
+    int32_t top_i[16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) { top_v[k] = -1e30f; top_i[k] = 0; }
+
+    for (int idx = tid; idx < n_vocab; idx += blockDim.x) {
+        float v = lr[idx];
+        if (v > top_v[15]) {
+            int pos = 15;
+            while (pos > 0 && v > top_v[pos - 1]) {
+                top_v[pos] = top_v[pos - 1];
+                top_i[pos] = top_i[pos - 1];
+                pos--;
+            }
+            top_v[pos] = v;
+            top_i[pos] = idx;
+        }
+    }
+
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    __shared__ int32_t s_cur[256];
+    s_cur[tid] = 0;
+
+    for (int k = 0; k < 16; ++k) {
+        int c = s_cur[tid];
+        s_v[tid] = (c < 16) ? top_v[c] : -1e30f;
+        s_i[tid] = (c < 16) ? top_i[c] : 0;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                if (s_v[tid + stride] > s_v[tid]) {
+                    s_v[tid] = s_v[tid + stride];
+                    s_i[tid] = s_i[tid + stride];
+                }
+            }
+            __syncthreads();
+        }
+        int32_t win_id = s_i[0];
+        float win_val = s_v[0];
+        if (tid == 0) {
+            out_ids[row * 16 + k] = win_id;
+            out_vals[row * 16 + k] = win_val;
+        }
+        if (s_cur[tid] < 16 && top_i[s_cur[tid]] == win_id) {
+            s_cur[tid]++;
+        }
+        __syncthreads();
+    }
+}
+
+void fq_cuda_dflash_rmsnorm(const float* x, const float* w, float* y, int n_embd, int batch, float eps, void* stream) {
+    dflash_rmsnorm_kernel<<<batch, 256, 0, (cudaStream_t)stream>>>(x, w, y, n_embd, eps);
+}
+
+void fq_cuda_dflash_conv_prepare(
+    const float* coeffs, const float* x, const float* base, float* y, float* d1_out,
+    int batch, int block_size, int h, int n_groups, void* stream
+) {
+    dim3 grid(batch, (h + 255) / 256);
+    dflash_conv_prepare_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(coeffs, x, base, y, d1_out, block_size, h, n_groups);
+}
+
+void fq_cuda_dflash_conv_finish_add_rmsnorm(
+    const float* x, const float* d1, const float* base, const float* residual, const float* w,
+    float* y_norm, float* res_out, int batch, int block_size, int h, int n_groups, float eps, void* stream
+) {
+    dflash_conv_finish_add_rmsnorm_kernel<<<batch, 256, 0, (cudaStream_t)stream>>>(
+        x, d1, base, residual, w, y_norm, res_out, block_size, h, n_groups, eps);
+}
+
+void fq_cuda_dflash_qk_norm_rope(
+    float* q, float* k, const float* v, const float* q_nw, const float* k_nw,
+    float* k_cache, float* v_cache, int start_pos, int window, int batch, float eps, float rope_theta, void* stream
+) {
+    dim3 grid(batch, q ? 18 : 2);
+    if (!q) {
+        // Launch with h offset by passing k-only? Use 18 blocks and skip q==nullptr cleanly!
+        grid = dim3(batch, 18);
+    }
+    dflash_qk_norm_rope_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        q, k, v, q_nw, k_nw, k_cache, v_cache, start_pos, window, batch, eps, rope_theta);
+}
+
+void fq_cuda_dflash_gqa_attn(
+    const float* q, const float* k_blk, const float* v_blk,
+    const float* k_cache, const float* v_cache, float* out,
+    int ctx_start, int ctx_end, int window, int block_len, void* stream
+) {
+    dim3 grid(block_len, 16);
+    dflash_gqa_attn_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        q, k_blk, v_blk, k_cache, v_cache, out, ctx_start, ctx_end, window, block_len);
+}
+
+void fq_cuda_dflash_silu_mul(const float* gate, const float* up, float* out, int n, void* stream) {
+    dflash_silu_mul_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(gate, up, out, n);
+}
+
+void fq_cuda_dflash_row_topk16(const float* logits, int32_t* out_ids, float* out_vals, int n_vocab, int batch, void* stream) {
+    dflash_row_topk16_kernel<<<batch, 256, 0, (cudaStream_t)stream>>>(logits, out_ids, out_vals, n_vocab);
 }
 
 } // extern "C"

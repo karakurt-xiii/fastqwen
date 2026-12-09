@@ -812,7 +812,7 @@ impl MtpHead {
 
             let mut n_hot = 0i32;
             let mut n_cold = 0i32;
-            let mut all_eids = [-1i32; 32];
+            let mut all_eids = [-1i32; 64];
             fg_cpu_doorbell_run_layer_batch(
                 self.h_mtp_db as *mut c_void, seq,
                 self.gate_up_exps.ptr, self.gate_up_exp_bytes,
