@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TRANS_DIR = ROOT / "translator"
 MODELS_DIR = TRANS_DIR / "models"
 
-HF_REPO = "HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive"
+HF_REPO = "IndexTeam/Index-Translate-9B-GGUF"
 
 
 def download_file(url: str, dst: Path, desc: str) -> None:

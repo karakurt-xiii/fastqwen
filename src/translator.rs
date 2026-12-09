@@ -127,10 +127,10 @@ impl TranslatorClient {
                 .map(|e| e.path())
                 .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("gguf"))
                 .collect();
-            // Prefer Gemma-4-E4B first
+            // Prefer Index-Translate-9B first
             ggufs.sort_by_key(|p| {
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-                if name.contains("gemma-4-e4b") { 0 } else { 1 }
+                if name.contains("index-translate") { 0 } else if name.contains("gemma-4") { 1 } else { 2 }
             });
             if let Some(first) = ggufs.into_iter().next() {
                 return Some(first);
@@ -206,9 +206,7 @@ impl TranslatorClient {
                 "--port",
                 &TRANSLATOR_PORT.to_string(),
                 "-ngl",
-                "99",
-                "-ot",
-                ".*per_layer.*=CPU",
+                "22",
                 "-ot",
                 "token_embd=CPU",
                 "--threads",
@@ -217,8 +215,6 @@ impl TranslatorClient {
                 "4096",
                 "--flash-attn",
                 "on",
-                "--reasoning-budget",
-                "0",
                 "--log-disable",
             ])
             .stdin(Stdio::null())
@@ -350,7 +346,8 @@ impl TranslatorClient {
         Ok(restore_code_and_math(&translated, &blocks))
     }
 
-    /// Translate full English response into literary Russian in one full-context pass with live streaming!
+    /// Translate English response into literary Russian using sliding-window chunks (~450 tokens)
+    /// with live token-by-token streaming so Index-Translate-9B never skips long text and preserves context.
     pub fn translate_en_to_ru_stream<F>(&self, text: &str, mut on_progress: F) -> Result<String>
     where
         F: FnMut(&str),
@@ -360,32 +357,73 @@ impl TranslatorClient {
             return Ok(String::new());
         }
         let (protected, blocks) = protect_code_and_math(trimmed);
-        let prompt = format!(
-            "Ты — профессиональный литературный переводчик с английского на русский (уровень художественного издательства).\n\
-Правила:\n\
-1. НИКОГДА не переводи идиомы и метафоры дословно (никакой кальки с английского синтаксиса).\n\
-2. Строго следи за родом, падежами и согласованием прилагательных с существительными в русском языке.\n\
-3. Сохраняй стиль, чёрный юмор, интонацию, markdown-разметку и все плейсхолдеры [[FQ_CODE_N]] без изменений.\n\
-4. Выведи ТОЛЬКО готовый русский перевод, без комментариев.\n\n\
-Примеры правильного перевода:\n\
-EN: He didn't want them to have it too sweet. And the elves, who had seen everything and forgotten nothing, understood at once.\n\
-RU (плохо, калька): Он не хочет, чтобы они были слишком сладкими. И эльфы, видевшие всё и забывшие ни единого, поняли сразу.\n\
-RU (хорошо, живой русский): Он не хотел, чтобы жизнь казалась им мёдом. А эльфы, которые повидали всякое и ничего не забывали, всё поняли с полуслова.\n\n\
-EN: Inside sat a small brass funnel that hadn't been polished since some tsar's reign.\n\
-RU (хорошо, правильный род): Внутри лежала маленькая латунная воронка, которую не чистили со времён какого-то царя.\n\n\
-Теперь переведи следующий текст:\n\n{}",
-            protected
-        );
-        let mut last_emit = Instant::now();
-        let translated = self.call_translate_stream(&prompt, |so_far| {
-            if last_emit.elapsed() >= Duration::from_millis(80) {
-                on_progress(&restore_code_and_math(so_far, &blocks));
-                last_emit = Instant::now();
+
+        let mut chunks: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for para in protected.split("\n\n") {
+            let p = para.trim();
+            if p.is_empty() {
+                continue;
             }
-        })?;
-        let final_ru = restore_code_and_math(&translated, &blocks);
-        on_progress(&final_ru);
-        Ok(final_ru)
+            if !cur.is_empty() && cur.len() + p.len() + 2 > 1400 {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push_str("\n\n");
+            }
+            cur.push_str(p);
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+
+        let mut done_parts: Vec<String> = Vec::with_capacity(chunks.len());
+        let mut last_ru_tail = String::new();
+
+        for chunk in chunks {
+            let ctx_block = if last_ru_tail.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "Предыдущий абзац уже переведённого текста (только для контекста, НЕ повторяй его):\n{}\n\n",
+                    last_ru_tail
+                )
+            };
+            let prompt = format!(
+                "Ты — профессиональный литературный переводчик с английского на русский.\n\
+Переведи следующий фрагмент на живой, естественный, литературный русский язык без кальки и грамматических ошибок. \
+Сохрани стиль, чёрный юмор, интонацию, markdown-разметку и все плейсхолдеры [[FQ_CODE_N]] без изменений. \
+Выведи ТОЛЬКО перевод этого фрагмента, без комментариев.\n\n\
+{}Текст для перевода:\n{}",
+                ctx_block, chunk
+            );
+
+            let prefix = if done_parts.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n\n", done_parts.join("\n\n"))
+            };
+            let mut last_emit = Instant::now();
+            let translated = self.call_translate_stream(&prompt, |so_far| {
+                if last_emit.elapsed() >= Duration::from_millis(80) {
+                    let combined = format!("{}{}", prefix, restore_code_and_math(so_far, &blocks));
+                    on_progress(&combined);
+                    last_emit = Instant::now();
+                }
+            })?;
+            let ru_chunk = restore_code_and_math(&translated, &blocks);
+            last_ru_tail = ru_chunk
+                .rsplit("\n\n")
+                .next()
+                .unwrap_or(&ru_chunk)
+                .chars()
+                .take(400)
+                .collect();
+            done_parts.push(ru_chunk);
+            on_progress(&done_parts.join("\n\n"));
+        }
+
+        Ok(done_parts.join("\n\n"))
     }
 }
 
