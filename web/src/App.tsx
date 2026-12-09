@@ -8,7 +8,19 @@ import { FgMarkIcon } from './components/Icons';
 import { MemoryRack } from './components/MemoryRack';
 import { MessageRow, StreamingMessageRow } from './components/MessageRow';
 import { TelemetryBar } from './components/TelemetryBar';
-import type { ActivatedCard, ChatSession, ChatSummaryItem, MemoryCard, ReasoningEffort, ToolActivity, WebMode } from './types';
+import type {
+  ActivatedCard,
+  ChatSession,
+  ChatSummaryItem,
+  LoreEntry,
+  MemoryCard,
+  ReasoningEffort,
+  SceneHud,
+  ToolActivity,
+  WebMode,
+  WorldState,
+  WorldSummary,
+} from './types';
 
 const STARTER_PROMPTS = [
   'Разбери списком 4 плюса локальных MoE-моделей с жирными заголовками',
@@ -37,6 +49,10 @@ export function App() {
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('high');
   const [webMode, setWebMode] = useState<WebMode>('fast');
   const [translateMode, setTranslateMode] = useState(false);
+  const [directorNote, setDirectorNote] = useState('');
+  const [worlds, setWorlds] = useState<WorldSummary[]>([]);
+  const [world, setWorld] = useState<WorldState | null>(null);
+  const [isDreaming, setIsDreaming] = useState(false);
   const [torAvailable, setTorAvailable] = useState(false);
   const [temperature, setTemperature] = useState(0.85);
   const [topK, setTopK] = useState(5);
@@ -500,7 +516,8 @@ export function App() {
             top_k: topK,
             min_p: minP,
             web_mode: webMode,
-          translate_mode: translateMode,
+            translate_mode: translateMode,
+            director_note: reasoningEffort === 'rp' && directorNote.trim() ? directorNote.trim() : undefined,
             max_tokens: 24576,
           },
           {
@@ -623,6 +640,7 @@ export function App() {
       reasoningEffort,
       webMode,
       translateMode,
+      directorNote,
       temperature,
       topK,
       minP,
@@ -656,6 +674,185 @@ export function App() {
     const hasArchived = session.messages.some((m) => m.archived);
     if (!hasArchived) return -1;
     return session.messages.findIndex((m) => !m.archived);
+  }, [session]);
+
+  const refreshWorlds = useCallback(async () => {
+    try {
+      const list = await api.listWorlds();
+      setWorlds(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWorlds();
+  }, [refreshWorlds]);
+
+  useEffect(() => {
+    const wid = session?.world_id;
+    if (!wid) {
+      setWorld(null);
+      return;
+    }
+    let alive = true;
+    api
+      .getWorld(wid)
+      .then((w) => {
+        if (alive) setWorld(w);
+      })
+      .catch(() => {
+        if (alive) setWorld(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [session?.world_id, session?.id]);
+
+  const handleSelectWorld = useCallback(
+    async (worldId: string) => {
+      try {
+        const w = await api.getWorld(worldId);
+        setWorld(w);
+        if (session) {
+          const res = await api.patchChat(session.id, { world_id: worldId });
+          setSession(res.session);
+        }
+        showToast(`Мир подключён: ${w.name}`);
+      } catch (err) {
+        showToast(`Ошибка мира: ${(err as Error).message}`);
+      }
+    },
+    [session, showToast],
+  );
+
+  const handleCreateWorld = useCallback(
+    async (name: string) => {
+      try {
+        const w = await api.createWorld(name);
+        setWorld(w);
+        await refreshWorlds();
+        if (session) {
+          const res = await api.patchChat(session.id, { world_id: w.id });
+          setSession(res.session);
+        }
+        showToast(`Создан мир: ${w.name}`);
+      } catch (err) {
+        showToast(`Ошибка создания мира: ${(err as Error).message}`);
+      }
+    },
+    [session, refreshWorlds, showToast],
+  );
+
+  const handleSaveScene = useCallback(
+    async (scene: SceneHud) => {
+      if (!world) return;
+      try {
+        const updated = await api.saveWorldScene(world.id, scene);
+        setWorld(updated);
+        showToast('Трекер сцены обновлён');
+      } catch (err) {
+        showToast(`Ошибка сцены: ${(err as Error).message}`);
+      }
+    },
+    [world, showToast],
+  );
+
+  const handleCreateWorldEntry = useCallback(
+    async (entry: { kind: string; name: string; triggers: string[]; pinned: boolean; compiled_truth: string }) => {
+      let targetWorld = world;
+      if (!targetWorld) {
+        const created = await api.createWorld(session?.title || 'Новый мир');
+        targetWorld = created;
+        setWorld(created);
+        await refreshWorlds();
+        if (session) {
+          const res = await api.patchChat(session.id, { world_id: created.id });
+          setSession(res.session);
+        }
+      }
+      try {
+        const updated = await api.createWorldEntry(targetWorld.id, entry);
+        setWorld(updated);
+        await refreshWorlds();
+        showToast(`Добавлено в лорбук: ${entry.name}`);
+      } catch (err) {
+        showToast(`Ошибка лорбука: ${(err as Error).message}`);
+      }
+    },
+    [world, session, refreshWorlds, showToast],
+  );
+
+  const handlePatchWorldEntry = useCallback(
+    async (entryId: string, patch: Partial<Pick<LoreEntry, 'kind' | 'name' | 'triggers' | 'pinned' | 'compiled_truth'>>) => {
+      if (!world) return;
+      try {
+        const updated = await api.patchWorldEntry(world.id, entryId, patch);
+        setWorld(updated);
+      } catch (err) {
+        showToast(`Ошибка правки: ${(err as Error).message}`);
+      }
+    },
+    [world, showToast],
+  );
+
+  const handleDeleteWorldEntry = useCallback(
+    async (entryId: string) => {
+      if (!world) return;
+      try {
+        const updated = await api.deleteWorldEntry(world.id, entryId);
+        setWorld(updated);
+        await refreshWorlds();
+      } catch (err) {
+        showToast(`Ошибка удаления: ${(err as Error).message}`);
+      }
+    },
+    [world, refreshWorlds, showToast],
+  );
+
+  const handleTriggerDream = useCallback(async () => {
+    if (!session || isStreaming || isRecapping || isDreaming) return;
+    setIsDreaming(true);
+    showToast('Dreaming: перевариваю сцену в память мира…');
+    try {
+      const res = await api.triggerDream(session.id);
+      setWorld(res.world);
+      if (session.world_id !== res.world.id) {
+        setSession((prev) => (prev ? { ...prev, world_id: res.world.id } : prev));
+      }
+      await refreshWorlds();
+      showToast(`Dreaming готов (${res.elapsed_sec}s): сущностей ${res.entries_updated}, событий +${res.events_added}`);
+    } catch (err) {
+      showToast(`Ошибка Dreaming: ${(err as Error).message}`);
+    } finally {
+      setIsDreaming(false);
+    }
+  }, [session, isStreaming, isRecapping, isDreaming, refreshWorlds, showToast]);
+
+  const handleRegenerate = useCallback(async () => {
+    if (!session || isStreaming || isRecapping) return;
+    const msgs = session.messages;
+    if (msgs.length < 2) return;
+    const last = msgs[msgs.length - 1];
+    const prevUser = msgs[msgs.length - 2];
+    if (last.role !== 'assistant' || prevUser.role !== 'user') return;
+    try {
+      await api.deleteMessage(session.id, last.id);
+      const afterDel = await api.deleteMessage(session.id, prevUser.id);
+      setSession(afterDel.session);
+      setActiveTokens(afterDel.active_tokens);
+      void sendText(prevUser.content);
+    } catch (err) {
+      showToast(`Ошибка перегенерации: ${(err as Error).message}`);
+    }
+  }, [session, isStreaming, isRecapping, sendText, showToast]);
+
+  const lastAssistantIdx = useMemo(() => {
+    if (!session) return -1;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      if (session.messages[i].role === 'assistant') return i;
+    }
+    return -1;
   }, [session]);
 
   const archivedCount = useMemo(
@@ -772,6 +969,17 @@ export function App() {
                 onPatchCard={handlePatchCard}
                 onDeleteCard={handleDeleteCard}
                 onClearAllThoughts={handleClearAllThoughts}
+                isRpMode={reasoningEffort === 'rp' || Boolean(session?.world_id)}
+                world={world}
+                worlds={worlds}
+                isDreaming={isDreaming}
+                onSelectWorld={handleSelectWorld}
+                onCreateWorld={handleCreateWorld}
+                onSaveScene={handleSaveScene}
+                onCreateWorldEntry={handleCreateWorldEntry}
+                onPatchWorldEntry={handlePatchWorldEntry}
+                onDeleteWorldEntry={handleDeleteWorldEntry}
+                onTriggerDream={handleTriggerDream}
                 onClose={() => {
                   setRackOpen(false);
                   setFocusSysPrompt(false);
@@ -842,9 +1050,11 @@ export function App() {
                           msg={msg}
                           index={idx}
                           disabled={isStreaming || isRecapping}
+                          isLastAssistant={idx === lastAssistantIdx && idx === session.messages.length - 1}
                           onClickRagBadge={() => setRackOpen(true)}
                           onDeleteMessage={handleDeleteMessage}
                           onDeleteThought={handleDeleteThought}
+                          onRegenerate={handleRegenerate}
                         />
                       </motion.div>
                     ))}
@@ -871,7 +1081,11 @@ export function App() {
           <CommandDeck
             value={input}
             onChange={setInput}
-            onSend={() => sendText(input)}
+            onSend={() => {
+              const txt = input;
+              void sendText(txt);
+              if (directorNote.trim()) setDirectorNote('');
+            }}
             onAbort={handleAbort}
             isStreaming={isStreaming}
             isRecapping={isRecapping}
@@ -890,6 +1104,8 @@ export function App() {
               setTranslateMode(v);
               if (session) void api.patchChat(session.id, { translate_mode: v }).catch(() => {});
             }}
+            directorNote={directorNote}
+            onChangeDirectorNote={setDirectorNote}
             torAvailable={torAvailable}
             temperature={temperature}
             onChangeTemperature={(v) => {

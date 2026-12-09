@@ -5,6 +5,10 @@ use crate::rag::{
     build_memory_system_block, build_recap_extraction_prompt, now_unix, parse_recap_json,
     retrieve_relevant_cards, ActivatedCard, ChatMsg, ChatSession, ChatStore, MemoryCard,
 };
+use crate::rp::{
+    build_recent_slop_reminder, format_director_note_block, rp_system_instructions,
+    RP_THINK_PREFILL_SEED,
+};
 use crate::sherlock::{
     detect_sherlock_phase, extract_clarifying_questions, prompt_analysis_facts,
     prompt_analysis_falsify, prompt_analysis_final, prompt_analysis_hypotheses,
@@ -18,6 +22,10 @@ use crate::web_tools::{
     render_qwen4_assistant_tool_calls, render_qwen4_tools_block, tool_call_target_label, WebMode,
 };
 use crate::wiki::{parse_wiki_updates, WikiStore};
+use crate::world::{
+    apply_dreaming_json, build_dreaming_prompt, build_world_system_block, extract_wikilinks,
+    LoreEntry, SceneHud, WorldStore,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -187,6 +195,8 @@ struct CreateChatReq {
     web_mode: Option<String>,
     #[serde(default)]
     translate_mode: Option<bool>,
+    #[serde(default)]
+    world_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +223,8 @@ struct PatchChatReq {
     web_mode: Option<String>,
     #[serde(default)]
     translate_mode: Option<bool>,
+    #[serde(default)]
+    world_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +269,8 @@ struct SendMessageReq {
     web_mode: Option<String>,
     #[serde(default)]
     translate_mode: Option<bool>,
+    #[serde(default)]
+    director_note: Option<String>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
 }
@@ -389,6 +403,7 @@ fn resolve_effort(enable_thinking: Option<bool>, reasoning_effort: Option<&str>,
             "low" => "low",
             "high" => "high",
             "xhigh" => "xhigh",
+            "rp" => "rp",
             "sherlock" => "sherlock",
             _ => if default_thinking { "high" } else { "off" },
         };
@@ -405,24 +420,33 @@ fn build_qwen4_chat_prompt_with_sys_prefix(
     effort: &str,
     tools: &[serde_json::Value],
 ) -> (String, String) {
-    let mut s = format!("<|im_start|>system\nReasoning effort is set to {}.", effort);
+    let qwen_effort = if effort == "rp" { "high" } else { effort };
+    let mut sys_blocks: Vec<String> = vec![format!("Reasoning effort is set to {}.", qwen_effort)];
     if !tools.is_empty() {
-        s.push_str("\n\n");
-        s.push_str(&render_qwen4_tools_block(tools));
+        sys_blocks.push(render_qwen4_tools_block(tools));
     }
-    s.push_str("<|im_end|>\n");
-    let mut sys_prefix_end = s.len();
-    let mut leading_sys = true;
-    for m in messages {
+    let mut start_idx = 0usize;
+    while start_idx < messages.len() {
+        let r = messages[start_idx].role.as_str();
+        if r == "system" || r == "developer" {
+            let txt = messages[start_idx].content.trim();
+            if !txt.is_empty() {
+                sys_blocks.push(txt.to_string());
+            }
+            start_idx += 1;
+        } else {
+            break;
+        }
+    }
+    let mut s = format!("<|im_start|>system\n{}<|im_end|>\n", sys_blocks.join("\n\n"));
+    let sys_prefix = s.clone();
+    for m in &messages[start_idx..] {
         let role = match m.role.as_str() {
             "assistant" | "model" => "assistant",
             "system" | "developer" => "system",
             "tool" => "tool",
             _ => "user",
         };
-        if role != "system" {
-            leading_sys = false;
-        }
         if role == "assistant" {
             s.push_str("<|im_start|>assistant\n<think>");
             let rc = m.reasoning_content.as_deref().unwrap_or("").trim();
@@ -446,14 +470,12 @@ fn build_qwen4_chat_prompt_with_sys_prefix(
             s.push_str(&m.content);
             s.push_str("<|im_end|>\n");
         }
-        if leading_sys {
-            sys_prefix_end = s.len();
-        }
     }
-    let sys_prefix = s[..sys_prefix_end].to_string();
     s.push_str("<|im_start|>assistant\n<think>");
     if effort == "off" {
         s.push_str("</think>");
+    } else if effort == "rp" {
+        s.push_str(RP_THINK_PREFILL_SEED);
     }
     (s, sys_prefix)
 }
@@ -561,9 +583,11 @@ fn run_session_recap(
     let to_archive_refs: Vec<&ChatMsg> = to_archive_idx.iter().map(|&i| &session.messages[i]).collect();
 
     let extract_prompt = build_recap_extraction_prompt(
+        &session.system_prompt,
         &session.recap_summary,
         &session.cards,
         &to_archive_refs,
+        session.translate_mode,
     );
     let prompt_ids = tok.encode(&extract_prompt, false);
     let max_ctx = eng.cfg.max_ctx;
@@ -622,6 +646,7 @@ fn think_budget_for_effort(effort: &str, max_gen: usize) -> Option<usize> {
     let base = match effort {
         "off" => return None,
         "low" => 2048usize,
+        "rp" => 2048usize,
         "high" => 6144usize,
         "xhigh" => 16384usize,
         _ => 6144usize,
@@ -974,6 +999,7 @@ fn handle_client(
     tok: &QwenTokenizer,
     store: &ChatStore,
     wiki: &WikiStore,
+    worlds: &WorldStore,
     translator: &TranslatorClient,
     allowed_macs: &[String],
     local_lan_ip: Option<&str>,
@@ -1144,6 +1170,98 @@ fn handle_client(
         }
     }
 
+    // --- 1c. Per-Session Isolated RP Worlds & Living Lorebook ---
+    if method == "GET" && path == "/api/worlds" {
+        let list = worlds.list();
+        return send_json(&mut stream, "200 OK", &serde_json::to_string(&list)?);
+    }
+
+    if method == "POST" && path == "/api/worlds" {
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let name = v["name"].as_str().map(|s| s.to_string());
+        let id = v["id"].as_str().map(|s| s.to_string());
+        let w = worlds.create(id, name)?;
+        return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/worlds/") {
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if !segs.is_empty() {
+            let wid = segs[0];
+            if segs.len() == 1 && method == "GET" {
+                let w = worlds.load_or_create(wid, wid)?;
+                return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
+            }
+            if segs.len() == 1 && method == "DELETE" {
+                worlds.delete(wid)?;
+                return send_json(&mut stream, "200 OK", r#"{"ok":true}"#);
+            }
+            if segs.len() == 2 && segs[1] == "scene" && method == "PUT" {
+                let mut w = worlds.load_or_create(wid, wid)?;
+                let scene: SceneHud = serde_json::from_slice(&body)?;
+                w.scene = scene;
+                w.updated_at = now_unix();
+                worlds.save(&w)?;
+                return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
+            }
+            if segs.len() == 2 && segs[1] == "entries" && method == "POST" {
+                let mut w = worlds.load_or_create(wid, wid)?;
+                let v: serde_json::Value = serde_json::from_slice(&body)?;
+                let ts = now_unix();
+                let truth = v["compiled_truth"].as_str().unwrap_or("").to_string();
+                let links = extract_wikilinks(&truth);
+                let triggers = v["triggers"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+                    .unwrap_or_default();
+                let entry = LoreEntry {
+                    id: format!("lore-{}-{}", ts, w.entries.len()),
+                    kind: v["kind"].as_str().unwrap_or("LORE").to_uppercase(),
+                    name: v["name"].as_str().unwrap_or("Untitled").trim().to_string(),
+                    triggers,
+                    pinned: v["pinned"].as_bool().unwrap_or(false),
+                    compiled_truth: truth,
+                    timeline: Vec::new(),
+                    links,
+                    updated_at: ts,
+                };
+                w.entries.push(entry);
+                w.updated_at = ts;
+                worlds.save(&w)?;
+                return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
+            }
+            if segs.len() == 3 && segs[1] == "entries" {
+                let eid = segs[2];
+                let mut w = worlds.load_or_create(wid, wid)?;
+                if method == "DELETE" {
+                    w.entries.retain(|e| e.id != eid);
+                    w.updated_at = now_unix();
+                    worlds.save(&w)?;
+                    return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
+                }
+                if method == "PATCH" {
+                    let v: serde_json::Value = serde_json::from_slice(&body)?;
+                    if let Some(e) = w.entries.iter_mut().find(|e| e.id == eid) {
+                        if let Some(k) = v["kind"].as_str() { e.kind = k.to_uppercase(); }
+                        if let Some(n) = v["name"].as_str() { e.name = n.trim().to_string(); }
+                        if let Some(p) = v["pinned"].as_bool() { e.pinned = p; }
+                        if let Some(arr) = v["triggers"].as_array() {
+                            e.triggers = arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
+                        }
+                        if let Some(ct) = v["compiled_truth"].as_str() {
+                            e.compiled_truth = ct.to_string();
+                            e.links = extract_wikilinks(ct);
+                        }
+                        e.updated_at = now_unix();
+                    }
+                    w.updated_at = now_unix();
+                    worlds.save(&w)?;
+                    return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
+                }
+            }
+        }
+    }
+
     // --- 2. Chat CRUD & Memory Deck Endpoints ---
     if method == "GET" && path == "/api/chats" {
         let list = store.list();
@@ -1172,6 +1290,10 @@ fn handle_client(
         if let Some(e) = req.reasoning_effort { session.reasoning_effort = e; changed = true; }
         if let Some(w) = req.web_mode { session.web_mode = w; changed = true; }
         if let Some(tm) = req.translate_mode { session.translate_mode = tm; changed = true; }
+        if let Some(wid) = req.world_id {
+            session.world_id = if wid.trim().is_empty() { None } else { Some(wid.trim().to_string()) };
+            changed = true;
+        }
         if changed {
             store.save(&session)?;
         }
@@ -1227,6 +1349,9 @@ fn handle_client(
             if let Some(e) = req.reasoning_effort { session.reasoning_effort = e; }
             if let Some(w) = req.web_mode { session.web_mode = w; }
             if let Some(tm) = req.translate_mode { session.translate_mode = tm; }
+            if let Some(wid) = req.world_id {
+                session.world_id = if wid.trim().is_empty() { None } else { Some(wid.trim().to_string()) };
+            }
             session.updated_at = now_unix();
             store.save(&session)?;
             let active_tokens = estimate_active_tokens(&session, tok);
@@ -1379,6 +1504,92 @@ fn handle_client(
             return send_json(&mut stream, "200 OK", &resp);
         }
 
+        if segs.len() == 2 && segs[1] == "dream" && method == "POST" {
+            let t0 = Instant::now();
+            let mut session = store.load(chat_id)?;
+            let wid = match session.world_id.clone() {
+                Some(id) if !id.trim().is_empty() => id,
+                _ => {
+                    let id = format!("world-{}", session.id);
+                    session.world_id = Some(id.clone());
+                    store.save(&session)?;
+                    id
+                }
+            };
+            let mut world = worlds.load_or_create(&wid, &session.title)?;
+            let recent: Vec<ChatMsg> = session.messages.iter().rev().take(12).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+            let user_body = build_dreaming_prompt(&world, &session.system_prompt, &recent, session.translate_mode);
+            let dream_prompt = format!(
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think></think>\n{{",
+                user_body
+            );
+            let prompt_ids = tok.encode(&dream_prompt, false);
+            let max_ctx = eng.cfg.max_ctx;
+            let trimmed_ids = if prompt_ids.len() + 1400 > max_ctx {
+                &prompt_ids[prompt_ids.len().saturating_sub(max_ctx - 1400)..]
+            } else {
+                &prompt_ids[..]
+            };
+            eng.invalidate_prefix_cache();
+            let (mut next_tok, _) = eng.prefill_cached(trimmed_ids, None)?;
+            let mut pos = trimmed_ids.len();
+            let mut raw_bytes: Vec<u8> = vec![b'{'];
+            let mut brace_depth: i32 = 1;
+            let mut in_str = false;
+            let mut esc = false;
+            for _ in 0..1280 {
+                if next_tok == tok.eos_id || next_tok == tok.im_end_id || next_tok == tok.pad_id {
+                    break;
+                }
+                let piece = tok.decode_token_bytes(next_tok);
+                for &b in &piece {
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if b == b'\\' {
+                            esc = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else if b == b'"' {
+                        in_str = true;
+                    } else if b == b'{' {
+                        brace_depth += 1;
+                    } else if b == b'}' {
+                        brace_depth -= 1;
+                    }
+                }
+                raw_bytes.extend_from_slice(&piece);
+                if brace_depth <= 0 {
+                    break;
+                }
+                if pos + 1 >= max_ctx {
+                    break;
+                }
+                next_tok = eng.forward_doorbell_b1(next_tok, pos, 0.2, 5, 0.35);
+                pos += 1;
+            }
+            eng.invalidate_prefix_cache();
+            let raw_str = String::from_utf8_lossy(&raw_bytes).into_owned();
+            let (entries_updated, events_added) = match apply_dreaming_json(&mut world, &raw_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[DREAM] JSON parse error: {} | raw tail: {}", e, &raw_str[raw_str.len().saturating_sub(240)..]);
+                    (0, 0)
+                }
+            };
+            worlds.save(&world)?;
+            let elapsed = t0.elapsed().as_secs_f64();
+            let resp = serde_json::json!({
+                "world": world,
+                "entries_updated": entries_updated,
+                "events_added": events_added,
+                "elapsed_sec": (elapsed * 100.0).round() / 100.0,
+            })
+            .to_string();
+            return send_json(&mut stream, "200 OK", &resp);
+        }
+
         // POST /api/chats/:id/send (Main FQ-CHAT SSE Streaming + RAG + Auto-Recap + Native MTP!)
         if segs.len() == 2 && segs[1] == "send" && method == "POST" {
             let mut session = store.load(chat_id)?;
@@ -1476,29 +1687,73 @@ fn handle_client(
             );
 
             let web_mode = WebMode::parse(req.web_mode.as_deref());
-            let wiki_block = wiki.build_wiki_system_block(&req.content, 3);
+            let is_rp_or_world = effort == "rp" || session.world_id.is_some();
+            if is_rp_or_world && session.world_id.is_none() {
+                let wid = format!("world-{}", session.id);
+                session.world_id = Some(wid);
+                store.save(&session)?;
+            }
             let use_translate = translate_mode && translator.is_available();
-            let prompt_session = if use_translate {
-                // Qwen 4 reads Russian natively; skip the ~6s RU->EN VRAM swap before prefill!
-                // Only swap VRAM once after generation to translate Qwen 4's clean English response into Russian.
-                let mut ps = session.clone();
-                for m in &mut ps.messages {
+
+            // Strict isolation: RP chats NEVER pull global fq_wiki/ (Punch, personal notes);
+            // instead they use their own isolated Living Lorebook + Scene HUD + Verbatim Archive!
+            let wiki_block = if is_rp_or_world {
+                if let Some(ref wid) = session.world_id {
+                    if let Ok(world) = worlds.load_or_create(wid, &session.title) {
+                        build_world_system_block(&world, &session.messages, &req.content, 8)
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                wiki.build_wiki_system_block(&req.content, 3)
+            };
+
+            let mut prompt_session = session.clone();
+            if use_translate {
+                for m in &mut prompt_session.messages {
                     if m.role == "assistant" && !m.original_en.is_empty() {
                         m.content = m.original_en.clone();
                     } else if m.role == "user" {
                         m.content.push_str("\n\n[Respond strictly in natural, idiomatic English.]");
                     }
                 }
-                if !ps.system_prompt.is_empty() {
-                    ps.system_prompt.push('\n');
+                if !prompt_session.system_prompt.is_empty() {
+                    prompt_session.system_prompt.push('\n');
                 }
-                ps.system_prompt.push_str(
+                prompt_session.system_prompt.push_str(
                     "Always think and respond strictly in clear, natural, idiomatic English, even when the user writes in Russian.",
                 );
-                ps
-            } else {
-                session.clone()
-            };
+            }
+            if effort == "rp" {
+                let recent_asst: Vec<&str> = prompt_session
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|m| m.role == "assistant")
+                    .take(2)
+                    .map(|m| m.content.as_str())
+                    .collect();
+                let slop_rem = build_recent_slop_reminder(&recent_asst);
+                if !prompt_session.system_prompt.is_empty() {
+                    prompt_session.system_prompt.push_str("\n\n");
+                }
+                prompt_session.system_prompt.push_str(&rp_system_instructions(use_translate));
+                if !slop_rem.is_empty() {
+                    prompt_session.system_prompt.push('\n');
+                    prompt_session.system_prompt.push_str(&slop_rem);
+                }
+            }
+            if let Some(ref dir_note) = req.director_note {
+                let blk = format_director_note_block(dir_note);
+                if !blk.is_empty() {
+                    if let Some(last_u) = prompt_session.messages.last_mut() {
+                        last_u.content.push_str(&blk);
+                    }
+                }
+            }
             let mut cur_prompt_str = build_session_prompt(&prompt_session, &retrieved, &wiki_block, effort, web_mode);
 
             if effort == "sherlock" {
@@ -1689,7 +1944,17 @@ fn handle_client(
 
             let mut decode_secs: f64 = 0.0;
             let mut full_content = String::new();
-            let mut full_reasoning = String::new();
+            let mut full_reasoning = if effort == "rp" {
+                let seed = RP_THINK_PREFILL_SEED.trim_start().to_string();
+                let _ = send_sse_event(
+                    &mut stream,
+                    "delta",
+                    &serde_json::json!({ "reasoning": seed }).to_string(),
+                );
+                seed
+            } else {
+                String::new()
+            };
             let mut think_ms: u64 = 0;
             let mut gen_count_total: usize = 0;
             let mut final_pos_seen: usize = 0;
@@ -2449,6 +2714,7 @@ pub fn run_http_server(
 ) -> Result<()> {
     let store = ChatStore::open("fq_chats")?;
     let wiki = WikiStore::open("fq_wiki")?;
+    let worlds = WorldStore::open("fq_worlds")?;
     let translator = TranslatorClient::new(".");
     let allowed_macs = load_allowed_macs();
     let web_dist = PathBuf::from("web").join("dist");
@@ -2480,6 +2746,7 @@ pub fn run_http_server(
                     tok,
                     &store,
                     &wiki,
+                    &worlds,
                     &translator,
                     &allowed_macs,
                     lan_ip.as_deref(),

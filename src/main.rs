@@ -7,12 +7,14 @@ mod gguf;
 mod mtp;
 mod pld;
 mod rag;
+mod rp;
 mod server;
 mod sherlock;
 mod tokenizer;
 mod translator;
 mod web_tools;
 mod wiki;
+mod world;
 
 use anyhow::Result;
 use engine::{sample_argmax, Qwen4Engine};

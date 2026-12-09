@@ -1,5 +1,5 @@
 export type CardCategory = 'FACT' | 'DECISION' | 'CODE' | 'PREF' | 'ENTITY' | string;
-export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh' | 'sherlock';
+export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh' | 'rp' | 'sherlock';
 export type WebMode = 'off' | 'fast' | 'tor';
 
 export interface ToolActivity {
@@ -61,6 +61,7 @@ export interface ChatSession {
   reasoning_effort?: ReasoningEffort;
   web_mode?: WebMode;
   translate_mode?: boolean;
+  world_id?: string | null;
 }
 
 export interface ChatSummaryItem {
@@ -190,5 +191,58 @@ export interface WikiIngestResponse {
   pages: WikiPageSummary[];
   index: string;
   log: string;
+  elapsed_sec: number;
+}
+
+export interface TimelineEvent {
+  id: string;
+  event: string;
+  witnesses: string[];
+  timestamp: number;
+}
+
+export interface LoreEntry {
+  id: string;
+  kind: 'CHARACTER' | 'LOCATION' | 'LORE' | 'ITEM' | 'FACTION' | string;
+  name: string;
+  triggers: string[];
+  pinned: boolean;
+  compiled_truth: string;
+  timeline: TimelineEvent[];
+  links: string[];
+  updated_at: number;
+}
+
+export interface SceneHud {
+  location: string;
+  time: string;
+  present_characters: string[];
+  absent_characters: string[];
+  active_hooks: string[];
+  notes: string;
+}
+
+export interface WorldState {
+  id: string;
+  name: string;
+  created_at: number;
+  updated_at: number;
+  scene: SceneHud;
+  entries: LoreEntry[];
+  dream_count: number;
+}
+
+export interface WorldSummary {
+  id: string;
+  name: string;
+  entry_count: number;
+  dream_count: number;
+  updated_at: number;
+}
+
+export interface DreamResponse {
+  world: WorldState;
+  entries_updated: number;
+  events_added: number;
   elapsed_sec: number;
 }

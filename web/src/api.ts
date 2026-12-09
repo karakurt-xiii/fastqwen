@@ -44,6 +44,46 @@ export const api = {
       body: JSON.stringify(opts),
     }),
 
+  listWorlds: () => jsonReq<import('./types').WorldSummary[]>('/api/worlds'),
+  createWorld: (name: string) =>
+    jsonReq<import('./types').WorldState>('/api/worlds', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  getWorld: (id: string) => jsonReq<import('./types').WorldState>(`/api/worlds/${encodeURIComponent(id)}`),
+  saveWorldScene: (id: string, scene: import('./types').SceneHud) =>
+    jsonReq<import('./types').WorldState>(`/api/worlds/${encodeURIComponent(id)}/scene`, {
+      method: 'PUT',
+      body: JSON.stringify(scene),
+    }),
+  createWorldEntry: (
+    worldId: string,
+    entry: { kind: string; name: string; triggers: string[]; pinned: boolean; compiled_truth: string },
+  ) =>
+    jsonReq<import('./types').WorldState>(`/api/worlds/${encodeURIComponent(worldId)}/entries`, {
+      method: 'POST',
+      body: JSON.stringify(entry),
+    }),
+  patchWorldEntry: (
+    worldId: string,
+    entryId: string,
+    patch: Partial<Pick<import('./types').LoreEntry, 'kind' | 'name' | 'triggers' | 'pinned' | 'compiled_truth'>>,
+  ) =>
+    jsonReq<import('./types').WorldState>(
+      `/api/worlds/${encodeURIComponent(worldId)}/entries/${encodeURIComponent(entryId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+  deleteWorldEntry: (worldId: string, entryId: string) =>
+    jsonReq<import('./types').WorldState>(
+      `/api/worlds/${encodeURIComponent(worldId)}/entries/${encodeURIComponent(entryId)}`,
+      { method: 'DELETE' },
+    ),
+  triggerDream: (chatId: string) =>
+    jsonReq<import('./types').DreamResponse>(`/api/chats/${chatId}/dream`, { method: 'POST' }),
+
   listChats: () => jsonReq<ChatSummaryItem[]>('/api/chats'),
 
   createChat: (opts?: {
@@ -57,6 +97,7 @@ export const api = {
     reasoning_effort?: string;
     web_mode?: string;
     translate_mode?: boolean;
+    world_id?: string | null;
   }) =>
     jsonReq<ChatSessionResponse>('/api/chats', {
       method: 'POST',
@@ -71,6 +112,7 @@ export const api = {
         reasoning_effort: opts?.reasoning_effort ?? null,
         web_mode: opts?.web_mode ?? null,
         translate_mode: opts?.translate_mode ?? null,
+        world_id: opts?.world_id ?? null,
       }),
     }),
 
@@ -90,6 +132,7 @@ export const api = {
       reasoning_effort?: string;
       web_mode?: string;
       translate_mode?: boolean;
+      world_id?: string | null;
     },
   ) =>
     jsonReq<ChatSessionResponse>(`/api/chats/${id}`, {
@@ -163,6 +206,7 @@ export const api = {
       min_p: number;
       web_mode: 'off' | 'fast' | 'tor';
       translate_mode?: boolean;
+      director_note?: string;
       max_tokens?: number;
     },
     callbacks: StreamCallbacks,
@@ -180,6 +224,7 @@ export const api = {
         min_p: payload.min_p,
         web_mode: payload.web_mode,
         translate_mode: payload.translate_mode ?? false,
+        director_note: payload.director_note?.trim() ? payload.director_note.trim() : null,
         max_tokens: payload.max_tokens ?? 24576,
       }),
       signal,

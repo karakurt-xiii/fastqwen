@@ -88,6 +88,8 @@ pub struct ChatSession {
     pub web_mode: String,
     #[serde(default)]
     pub translate_mode: bool,
+    #[serde(default)]
+    pub world_id: Option<String>,
 }
 
 fn default_threshold() -> u32 {
@@ -191,6 +193,7 @@ impl ChatStore {
             reasoning_effort: default_effort(),
             web_mode: default_web_mode(),
             translate_mode: false,
+            world_id: None,
         };
         self.save(&session)?;
         Ok(session)
@@ -367,15 +370,21 @@ pub fn retrieve_relevant_cards(
 // Smart Auto-Recap Prompt Builder & Robust JSON Card Extractor
 // ============================================================================
 pub fn build_recap_extraction_prompt(
+    system_prompt: &str,
     prev_recap: &str,
     existing_cards: &[MemoryCard],
     msgs_to_archive: &[&ChatMsg],
+    english_mode: bool,
 ) -> String {
     let mut transcript = String::new();
     for m in msgs_to_archive {
         let role = if m.role == "user" { "USER" } else { "ASSISTANT" };
-        // Cap huge code dumps cleanly so extraction stays crisp
-        let body: String = m.content.chars().take(1800).collect();
+        let src = if english_mode && !m.original_en.is_empty() {
+            m.original_en.as_str()
+        } else {
+            m.content.as_str()
+        };
+        let body: String = src.chars().take(1800).collect();
         transcript.push_str(&format!("[{}]: {}\n\n", role, body));
     }
 
@@ -384,10 +393,49 @@ pub fn build_recap_extraction_prompt(
         existing_titles.push_str(&format!("- [{}] {}\n", c.category, c.title));
     }
 
-    format!(
-        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+    let sys_ctx = if system_prompt.trim().is_empty() {
+        "(none)".to_string()
+    } else {
+        system_prompt.trim().chars().take(2500).collect()
+    };
+
+    if english_mode {
+        format!(
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+<|im_start|>user\n\
+You are the memory compressor for FQ-CHAT. Compress the archived transcript into a concise factual recap and atomic RAG memory cards.\n\
+CRITICAL: Always respect the SESSION SYSTEM PROMPT / SETTING below as established ground truth — NEVER guess what the scenario is or write meta-commentary like 'the user seems to be playing a game'.\n\
+Output STRICT valid JSON only, in clear English, with this exact schema:\n\
+{{\n\
+  \"recap\": \"Concise factual summary of the conversation/story so far (3-6 sentences, concrete facts, events, names, decisions, numbers)\",\n\
+  \"cards\": [\n\
+    {{\n\
+      \"category\": \"FACT | DECISION | CODE | PREF | ENTITY\",\n\
+      \"title\": \"Short title (2-5 words)\",\n\
+      \"content\": \"Precise minimal summary (1-3 sentences)\",\n\
+      \"keywords\": [\"keyword1\", \"keyword2\", \"keyword3\"]\n\
+    }}\n\
+  ]\n\
+}}\n\
+Rules:\n\
+- Create 2 to 6 high-signal cards (do not duplicate existing cards, no filler).\n\
+- Preserve exact names, numbers, paths, relationships, and user preferences.\n\n\
+SESSION SYSTEM PROMPT / SETTING:\n{}\n\n\
+PREVIOUS RECAP:\n{}\n\n\
+EXISTING CARDS:\n{}\n\n\
+MESSAGES TO ARCHIVE:\n{}\n\
+Return ONLY JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+            sys_ctx,
+            if prev_recap.trim().is_empty() { "(empty)" } else { prev_recap.trim() },
+            if existing_titles.is_empty() { "(none)" } else { &existing_titles },
+            transcript
+        )
+    } else {
+        format!(
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
 <|im_start|>user\n\
 Ты — модуль памяти чата FQ-CHAT. Твоя задача: сжать старую часть переписки в компактный рекап и извлечь атомарные карточки памяти для RAG.\n\
+ВАЖНО: Всегда учитывай СИСТЕМНУЮ ИНСТРУКЦИЮ / СЕТТИНГ ниже как установленный канон — НИКОГДА не гадай, что происходит, и не пиши мета-догадки вроде «похоже, это игра».\n\
 Ответь СТРОГО валидным JSON без пояснений снаружи, в следующем формате:\n\
 {{\n\
   \"recap\": \"Краткое связное резюме всего предыдущего контекста (3-6 предложений, только ключевые факты, решения, имена, числа, цели, язык оригинала)\",\n\
@@ -403,14 +451,17 @@ pub fn build_recap_extraction_prompt(
 Правила:\n\
 - Создай от 2 до 6 карточек только с реально полезной информацией (не дублируй уже существующие карточки, не пиши воду).\n\
 - Сохраняй точные числа, имена, пути, названия технологий и предпочтения пользователя.\n\n\
+СИСТЕМНАЯ ИНСТРУКЦИЯ / СЕТТИНГ:\n{}\n\n\
 ПРЕДЫДУЩИЙ РЕКАП:\n{}\n\n\
 УЖЕ СУЩЕСТВУЮЩИЕ КАРТОЧКИ:\n{}\n\n\
 СООБЩЕНИЯ ДЛЯ СЖАТИЯ:\n{}\n\
 Верни только JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>",
-        if prev_recap.is_empty() { "(нет)" } else { prev_recap },
-        if existing_titles.is_empty() { "(нет)" } else { &existing_titles },
-        transcript
-    )
+            sys_ctx,
+            if prev_recap.is_empty() { "(нет)" } else { prev_recap },
+            if existing_titles.is_empty() { "(нет)" } else { &existing_titles },
+            transcript
+        )
+    }
 }
 
 #[derive(Deserialize)]

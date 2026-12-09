@@ -8,13 +8,23 @@ interface MessageRowProps {
   msg: ChatMsg;
   index: number;
   disabled?: boolean;
+  isLastAssistant?: boolean;
   onClickRagBadge?: () => void;
   onDeleteMessage?: (msgId: string) => void;
   onDeleteThought?: (msgId: string) => void;
+  onRegenerate?: () => void;
 }
 
 export const MessageRow: React.FC<MessageRowProps> = React.memo(
-  ({ msg, disabled = false, onClickRagBadge, onDeleteMessage, onDeleteThought }) => {
+  ({
+    msg,
+    disabled = false,
+    isLastAssistant = false,
+    onClickRagBadge,
+    onDeleteMessage,
+    onDeleteThought,
+    onRegenerate,
+  }) => {
     const [copied, setCopied] = useState(false);
     const [showEn, setShowEn] = useState(false);
     const isUser = msg.role === 'user';
@@ -57,6 +67,17 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
           <div className="max-w-[82%] sm:max-w-[74%] bg-[#1B1B18] border border-white/[0.09] px-4 py-3 text-[15px] leading-[1.65] text-[#F1EEE8] whitespace-pre-wrap break-words">
             {msg.content}
           </div>
+          {isLastAssistant && onRegenerate && !disabled && (
+            <button
+              type="button"
+              onClick={onRegenerate}
+              title="Переиграть последний ответ ИИ заново"
+              className="inline-flex items-center gap-1 hover:text-[#EAE7E1] transition-colors cursor-pointer"
+            >
+              <span>↻ Переиграть</span>
+            </button>
+          )}
+
           {onDeleteMessage && !disabled && (
             <button
               type="button"
@@ -114,6 +135,17 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
               }`}
             >
               <span>{showEn ? 'RU' : 'EN'}</span>
+            </button>
+          )}
+
+          {isLastAssistant && onRegenerate && !disabled && (
+            <button
+              type="button"
+              onClick={onRegenerate}
+              title="Переиграть последний ответ ИИ заново"
+              className="inline-flex items-center gap-1 hover:text-[#EAE7E1] transition-colors cursor-pointer"
+            >
+              <span>↻ Переиграть</span>
             </button>
           )}
 

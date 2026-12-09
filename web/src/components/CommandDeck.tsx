@@ -16,6 +16,8 @@ interface CommandDeckProps {
   onChangeWebMode: (m: WebMode) => void;
   translateMode: boolean;
   onChangeTranslateMode: (v: boolean) => void;
+  directorNote: string;
+  onChangeDirectorNote: (v: string) => void;
   torAvailable: boolean;
   temperature: number;
   onChangeTemperature: (t: number) => void;
@@ -37,6 +39,7 @@ const EFFORT_OPTIONS: { val: ReasoningEffort; label: string; tag: string; hint: 
   { val: 'low', label: 'Low', tag: 'LOW', hint: 'Краткая прикидка' },
   { val: 'high', label: 'High', tag: 'HIGH', hint: 'Глубокий разбор (по умолчанию)' },
   { val: 'xhigh', label: 'XHigh', tag: 'XHIGH', hint: 'Максимальная глубина анализа' },
+  { val: 'rp', label: 'RP', tag: 'RP', hint: 'Сцена, канон, Fog of War, подтекст + живой мир' },
   { val: 'sherlock', label: 'Sherlock', tag: 'SHERLOCK', hint: 'ACH анализ + обратное планирование' },
 ];
 
@@ -70,6 +73,8 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
   onChangeWebMode,
   translateMode,
   onChangeTranslateMode,
+  directorNote,
+  onChangeDirectorNote,
   torAvailable,
   temperature,
   onChangeTemperature,
@@ -92,6 +97,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
   const [effortOpen, setEffortOpen] = useState(false);
   const [webOpen, setWebOpen] = useState(false);
   const [tempOpen, setTempOpen] = useState(false);
+  const [directorOpen, setDirectorOpen] = useState(false);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -178,6 +184,31 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
             </motion.button>
           )}
         </AnimatePresence>
+
+        {/* Optional one-shot Director OOC bar for RP mode */}
+        {reasoningEffort === 'rp' && (directorOpen || directorNote.trim().length > 0) && (
+          <div className="mb-1.5 bg-[#1B1714] border border-[#E04F26]/35 px-2.5 py-1.5 flex items-center gap-2">
+            <span className="font-mono text-[10px] tracking-wider text-[#E04F26] shrink-0">
+              OOC
+            </span>
+            <input
+              type="text"
+              value={directorNote}
+              onChange={(e) => onChangeDirectorNote(e.target.value)}
+              placeholder="Заметка режиссёру на 1 ход (невидима персонажам)..."
+              className="flex-1 bg-transparent text-[13px] text-[#EAE7E1] placeholder-[#78746C] outline-none min-w-0"
+            />
+            {directorNote && (
+              <button
+                type="button"
+                onClick={() => onChangeDirectorNote('')}
+                className="text-[11px] text-[#78746C] hover:text-[#EAE7E1] cursor-pointer px-1"
+              >
+                ×
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Main square composer box */}
         <div className="bg-[#171715] border border-white/[0.12] focus-within:border-white/30 transition-colors">
@@ -431,6 +462,21 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
               >
                 <span className="font-mono text-[10.5px]">RU↔EN</span>
               </button>
+
+              {reasoningEffort === 'rp' && (
+                <button
+                  type="button"
+                  onClick={() => setDirectorOpen((v) => !v)}
+                  title="Пульт режиссёра (OOC-директива на 1 ход, невидима персонажам)"
+                  className={`inline-flex items-center gap-1 h-7 px-2 text-[11.5px] border transition-colors cursor-pointer select-none ${
+                    directorOpen || directorNote.trim()
+                      ? 'border-[#E04F26]/55 bg-[#261813] text-[#F1EEE8]'
+                      : 'border-transparent text-[#78746C] hover:text-[#BDB8AE]'
+                  }`}
+                >
+                  <span>Режиссёр</span>
+                </button>
+              )}
 
               {/* System prompt shortcut */}
               <button

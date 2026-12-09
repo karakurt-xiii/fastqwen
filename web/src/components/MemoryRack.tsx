@@ -1,6 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import type { ActivatedCard, ChatSession, MemoryCard } from '../types';
+import type {
+  ActivatedCard,
+  ChatSession,
+  LoreEntry,
+  MemoryCard,
+  SceneHud,
+  WorldState,
+  WorldSummary,
+} from '../types';
 import {
   CheckIcon,
   CloseIcon,
@@ -11,6 +19,7 @@ import {
   TrashIcon,
 } from './Icons';
 import { WikiPanel } from './WikiPanel';
+import { WorldPanel } from './WorldPanel';
 
 interface MemoryRackProps {
   session: ChatSession;
@@ -41,6 +50,17 @@ interface MemoryRackProps {
   ) => void;
   onDeleteCard: (cardId: string) => void;
   onClearAllThoughts: () => void;
+  isRpMode?: boolean;
+  world?: WorldState | null;
+  worlds?: WorldSummary[];
+  isDreaming?: boolean;
+  onSelectWorld?: (worldId: string) => void;
+  onCreateWorld?: (name: string) => void;
+  onSaveScene?: (scene: SceneHud) => void;
+  onCreateWorldEntry?: (entry: { kind: string; name: string; triggers: string[]; pinned: boolean; compiled_truth: string }) => void;
+  onPatchWorldEntry?: (entryId: string, patch: Partial<Pick<LoreEntry, 'kind' | 'name' | 'triggers' | 'pinned' | 'compiled_truth'>>) => void;
+  onDeleteWorldEntry?: (entryId: string) => void;
+  onTriggerDream?: () => void;
   onClose: () => void;
 }
 
@@ -70,9 +90,20 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
   onPatchCard,
   onDeleteCard,
   onClearAllThoughts,
+  isRpMode = false,
+  world = null,
+  worlds = [],
+  isDreaming = false,
+  onSelectWorld,
+  onCreateWorld,
+  onSaveScene,
+  onCreateWorldEntry,
+  onPatchWorldEntry,
+  onDeleteWorldEntry,
+  onTriggerDream,
   onClose,
 }) => {
-  const [tab, setTab] = useState<'memory' | 'wiki'>('memory');
+  const [tab, setTab] = useState<'memory' | 'world' | 'wiki'>(isRpMode ? 'world' : 'memory');
   const [catFilter, setCatFilter] = useState<string>('ALL');
   const [systemDraft, setSystemDraft] = useState<string>(session.system_prompt ?? '');
   const [thresholdDraft, setThresholdDraft] = useState<number>(session.recap_threshold_pct);
@@ -187,6 +218,17 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setTab('world')}
+            className={`px-2 py-1 text-[12.5px] font-medium transition-colors cursor-pointer ${
+              tab === 'world'
+                ? 'text-[#EAE7E1] border-b border-[#E04F26]'
+                : 'text-[#78746C] hover:text-[#CFCBC3]'
+            }`}
+          >
+            Мир {world ? <span className="font-mono text-[10.5px] opacity-70">{world.entries.length}</span> : null}
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('wiki')}
             className={`px-2 py-1 text-[12.5px] font-medium transition-colors cursor-pointer ${
               tab === 'wiki'
@@ -194,7 +236,7 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
                 : 'text-[#78746C] hover:text-[#CFCBC3]'
             }`}
           >
-            LLM Wiki
+            Wiki
           </button>
         </div>
         <button
@@ -210,6 +252,20 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
       <div className="flex-1 overflow-y-auto p-4 space-y-6">
         {tab === 'wiki' ? (
           <WikiPanel chatId={isDraft ? undefined : session.id} disabled={isStreaming || isRecapping} />
+        ) : tab === 'world' ? (
+          <WorldPanel
+            world={world}
+            worlds={worlds}
+            isDreaming={isDreaming}
+            isStreaming={isStreaming || isRecapping}
+            onSelectWorld={(id) => onSelectWorld?.(id)}
+            onCreateWorld={(name) => onCreateWorld?.(name)}
+            onSaveScene={(scene) => onSaveScene?.(scene)}
+            onCreateEntry={(entry) => onCreateWorldEntry?.(entry)}
+            onPatchEntry={(eid, patch) => onPatchWorldEntry?.(eid, patch)}
+            onDeleteEntry={(eid) => onDeleteWorldEntry?.(eid)}
+            onTriggerDream={() => onTriggerDream?.()}
+          />
         ) : (
         <>
         {/* Section 0: Per-Chat System Prompt */}

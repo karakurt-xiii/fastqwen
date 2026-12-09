@@ -2,6 +2,7 @@
 fq_chats/
 fg_chats/
 fq_wiki/
+fq_worlds/
 models/
 translator/
 fq_allowed_devices.json
