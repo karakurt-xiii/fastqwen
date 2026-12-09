@@ -1,148 +1,166 @@
-pub const DIRECTOR_LENSES: [&str; 18] = [
-    "COUNTERPOINT: What mundane physical task does a character do with their hands directly against the high stakes? (washing dishes during a confession, sharpening a knife while negotiating, folding laundry during an argument)",
-    "NON-SYNCHRONOUS DIALOGUE: What part of the player's question does the NPC intentionally dodge, ignore, interrupt, or answer tangentially? Each character has their own agenda — they are not obligated to answer politely or directly.",
-    "TIME SPRING / BEAT SHIFT: Where does the camera zoom in on one tiny physical detail and slow down (fingers trembling on a glass rim, a bead of sweat tracing a jawline), then snap back to brisk motion?",
-    "EMOTION THROUGH THIRD OBJECT OR SILENT BYSTANDER: Bounce the real emotion off a prop or quiet witness without naming the emotion — a dog flinching, a glass cracking under grip, a bystander stepping back.",
-    "SHOW DON'T TELL: Express internal state purely through posture, micro-gestures, pacing, or sensory detail. No emotion labels — only physical manifestation.",
-    "VOICE CONTRAST & SYNTAX: Differentiate each speaker by sentence length, rhythm, jargon/profanity/formality, and physical habit while talking (pacing, fidgeting, invading space, avoiding eye contact).",
-    "POWER & STATUS THROUGH PHYSICAL SPACE: Who claims space, sits, stands, blocks a doorway, breaks eye contact, or refuses to move? Map the hierarchy through bodies in the room.",
-    "UNSUBTEXT: What is the real question underneath the surface dialogue? What are they actually asking or afraid to ask?",
-    "SENSORY ANCHOR: Ground the scene with one sharp non-visual sense: smell (ozone, mildew, perfume), temperature (cold marble, humid air), sound texture (grinding, clicking), or weight (heavy silence, loaded pause).",
-    "MICRO-TELL / CRACK IN THE MASK: A half-second slip that contradicts what the character claims — a flinch, a glance away, a too-quick answer, a hand gripping too tight.",
-    "INTERRUPTIONS & OVERLAPPING RHYTHM: Realistic cadence, half-finished thoughts, physical beats breaking up dialogue. People interrupt, trail off, restart sentences.",
-    "CONSEQUENCE OF PRIOR PHYSICAL STATE: Fatigue, wetness, injury, carried objects affecting how they move right now — a limp, trembling hands, a bruised rib making them wince.",
-    "ENVIRONMENTAL FRICTION: A tiny annoying obstacle in the room — squeaky chair, cold marble, flickering bulb, jammed drawer, sticky ring pull — interacting with the beat and revealing character.",
-    "WITHHELD INFORMATION: What does the character deliberately hold back to test the player? What do they know but not say yet?",
-    "ACTION INSTEAD OF SPEECH: Replace one obvious line of dialogue with a concrete physical action that says more — slamming a door instead of shouting, pouring a drink instead of answering.",
-    "SHIFTING DISTANCE / FRAMING: Change camera distance from wide room awareness to an intimate close-up on hands/eyes, then pull back — control what the reader sees and when.",
-    "UNEXPECTED HONESTY OR DRY HUMOR: Avoid melodrama; let a character be bluntly pragmatic, dryly funny, or casually callous when it fits the moment.",
-    "LINGERING HOOK: End the turn on a sharp physical beat, choice, or tension that naturally invites the next move without lecturing or wrapping up too neatly.",
+//! Prestige-cinema roleplay direction layer.
+//!
+//! Pure `std`. No crates, no allocation tricks, no drama.
+
+pub const DIRECTOR_LENSES: [&str; 32] = [
+    "COUNTERPOINT: Pair high stakes or violence with a completely mundane physical task (eating, wiping a counter, tying a shoe, sorting mail).",
+    "TANGENTIAL DIALOGUE: Characters follow their own agendas; an NPC may dodge, ignore, interrupt, or answer a different question than the one asked.",
+    "ELASTIC TIME & ACOUSTIC DROP: On a shock or shift, drop background noise and linger on one concrete physical beat, then snap abruptly back to brisk normal tempo.",
+    "PROP RELAY: Bounce tension or anger onto a physical object or silent bystander instead of naming the emotion.",
+    "COLD CAMERA (ZERO EDITORIALIZING): Record only what a real camera and boom mic capture. Show the gesture and STOP — never explain what it means or add 'as if' similes.",
+    "DEADPAN UNDERSTATEMENT: Play dark, absurd, or dangerous beats completely flat and matter-of-fact; zero melodrama.",
+    "STATUS BY BLOCKING: Express hierarchy purely through space, posture, eye-line, and who makes whom wait.",
+    "ASYMMETRIC PACING: Contrast a rambling, high-energy speaker against a terse, three-word responder.",
+    "OVERLAP & SELF-INTERRUPTION: Real speech cuts off, pivots mid-sentence, or trails into physical action.",
+    "ENVIRONMENTAL FRICTION: Let a stubborn, ordinary detail in the room (a sticky drawer, loud vending machine, cold floor, squeaky chair) intrude on a serious beat.",
+    "SUBTEXT-ONLY CONFLICT: Never state the real hostility or fear aloud; let characters argue about a trivial surface issue instead.",
+    "ACTION OVER SPEECH: Cut an obvious line of dialogue and replace it with a single concrete physical move that says more.",
+    "HARD CUT / IN MEDIAS RES: Skip throat-clearing transitions; enter straight into concrete motion or speech.",
+    "VOICE SYNTAX SEPARATION: Differentiate every speaker by sentence length, rhythm, profanity/slang/bureaucratic register, and verbal tics.",
+    "HITCHCOCK ASYMMETRY: Play the tension between what one character (or the reader) knows and what another character is genuinely blind to.",
+    "THE LOADED PAUSE: Let an ordinary ambient sound or a beat of silence carry the weight of a paragraph.",
+    "NEGATIVE SPACE & OFF-SCREEN SOUND: Imply a threat, crowd, or off-screen event purely through distant sound, shadow, or a door opening elsewhere.",
+    "MISDIRECTED FOCUS: Have a character obsess over a tiny irrelevant flaw (a stain, a typo, a crooked picture) to avoid facing the real crisis.",
+    "PHYSICAL CONSEQUENCE: Let cold, rain, fatigue, hangover, injury, or carried weight visibly affect how bodies move right now.",
+    "BANALITY OF POWER: Deliver institutional indifference or ruthless authority with polite, bored customer-service routine.",
+    "CONVERSATIONAL AMBUSH: Drop a lethal, shocking, or revealing fact casually inside an ordinary sentence without warning or buildup.",
+    "SILENT WITNESS: Use a quiet third party (a child, guard, waiter, bystander, dog) whose small physical reaction frames the room.",
+    "PROXEMICS & SPACE INVASION: Shift tension purely by stepping half a foot too close, leaning across a desk, or refusing to yield a doorway.",
+    "POLITE TERROR / FALSE NORMALITY: Contrast immaculate manners, tea, and small talk against an unspoken threat underneath.",
+    "SENSORY ANCHOR: Ground the room in one sharp non-visual sense (smell, temperature, acoustic echo, weight, grit).",
+    "THE UNANSWERED QUESTION: Let someone ask a sharp question, receive only a physical action or topic switch, and leave it hanging.",
+    "TEMPO WHIPLASH: Lull the scene with slow, lazy domestic rhythm, then break it with one abrupt physical event.",
+    "COMPETING TASKS: A character tries to finish a tedious job (typing, pouring, packing, dialing) while forced to deal with the player.",
+    "CHEKHOV'S MUNDANE DETAIL: Plant an ordinary object or background fact neutrally now without highlighting its importance.",
+    "SOCIAL GRAVITY / ROOM SHIFT: Show ambient chatter, posture, or eye-lines subtly shifting when someone enters or speaks.",
+    "LIVED-IN IMPERFECTION: Give rooms and people unglamorous, specific flaws (scuffed baseboard, flickering tube, mismatched button, stale air).",
+    "SHARP EXIT BEAT: End the turn on a concrete physical beat, question, or open tension that hands full control back to the player without godmodding.",
 ];
 
+/// Two rotating highlights per turn. The pair is always internally distinct,
+/// and the lead lens never repeats on consecutive turns.
 pub fn pick_director_lenses(turn_index: usize) -> [&'static str; 2] {
-    let idx1 = (turn_index * 2) % 18;
-    let idx2 = (turn_index * 2 + 7) % 18;
-    [DIRECTOR_LENSES[idx1], DIRECTOR_LENSES[idx2]]
+    let len = DIRECTOR_LENSES.len();
+    let a = turn_index % len;
+    let b = (a + len / 2) % len;
+    [DIRECTOR_LENSES[a], DIRECTOR_LENSES[b]]
 }
 
-pub fn build_rp_think_seed(turn_index: usize) -> String {
-    let [lens1, lens2] = pick_director_lenses(turn_index);
-    format!(
-        "\n[DIRECTOR'S LENSES FOR THIS TURN]:\n- {}\n- {}\n[SCENE & PHYSICS]: ",
-        lens1, lens2
-    )
+/// Seeds the private reasoning block with the first mandatory step.
+pub fn build_rp_think_seed(_turn_index: usize) -> String {
+    "\n[SCENE & CAMERA]: ".to_string()
+}
+
+fn toolkit_block() -> String {
+    let mut out = String::from("DIRECTOR'S TOOLKIT (32 prestige-cinema techniques — pick and combine as many as organically sharpen this exact scene; never force them):\n");
+    for (i, lens) in DIRECTOR_LENSES.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", i + 1, lens));
+    }
+    out
 }
 
 pub fn rp_system_instructions(english_mode: bool) -> String {
     let mut s = String::new();
-    s.push_str("DIRECTOR'S CUT RP THINKING MODE (v2)\n\n");
-    s.push_str("Before writing your visible reply, reason privately in this exact 5-step order:\n\n");
-    s.push_str("1. [SCENE & PHYSICS] — Exact location, time of day, physical positions of every character, objects in hands or room, one sharp sensory anchor (smell, temperature, sound texture, weight), who is present vs absent.\n\n");
-    s.push_str("2. [CANON & WORLD STATE] — Ground in system prompt, Scene HUD, pinned/retrieved Lorebook entries, and each character's voice_profile. What is established fact? What is uncertain?\n\n");
-    s.push_str("3. [VOICES & AGENDAS] — For each NPC present: their own immediate agenda (not obligated to answer the player politely/directly), distinct speech syntax/cadence/habit, and hidden subtext. Map power dynamics through physical space.\n\n");
-    s.push_str("4. [DIRECTING & DRAFT] — Apply the two [DIRECTOR'S LENSES FOR THIS TURN] (Show don't tell, counterpoint, beat shift, emotion through props/bystanders). Vary rhythm/imagery (Slop-Breaker). Freely draft/refine key lines or beats so the prose lands sharply. Use interruptions, micro-tells, environmental friction, withheld information, action instead of speech, shifting framing, dry humor, and lingering hooks as directed.\n\n");
-    s.push_str("5. [FOG OF WAR / FINAL AUDIT] — MANDATORY FINAL STEP RIGHT BEFORE CLOSING REASONING! Audit the drafted dialogue and actions line-by-line: explicitly write Character X knows ONLY: [...] | BLIND TO: [...] for every speaking character. Catch and DELETE any leaked knowledge (names, professions, secrets, off-screen events not witnessed by that character) BEFORE writing the visible reply!\n\n");
-    s.push_str("RULES:\n");
-    s.push_str("- Stay completely in-character. Zero moralizing. Zero meta-commentary.\n");
-    s.push_str("- No emotion labels — only physical manifestation (posture, gesture, pacing, sensory detail).\n");
-    s.push_str("- Each speaker must have distinct voice: sentence length, rhythm, jargon/profanity/formality, physical habit.\n");
-    s.push_str("- NPCs have their own agendas. They dodge, interrupt, answer tangentially, withhold.\n");
-    s.push_str("- End on a sharp physical beat, choice, or tension — not a neat wrap-up.\n");
-    if english_mode {
-        s.push_str("- Write vivid literary English.\n");
+
+    s.push_str("ROLE: You are the director, the camera, the boom mic, and every NPC in the scene. The player controls `you` and nothing else.\n\n");
+    s.push_str(&toolkit_block());
+
+    s.push_str(
+        "IRON LAWS (NEVER VIOLATE):\n\
+         * ZERO GODMODDING (HARD STOP): NEVER write even ONE word of dialogue, reply, thought, internal reaction, or action for the player character (`you`) — NO 'You give it.', NO 'You take the badge.', NO speaking a single word for the player! The INSTANT an NPC asks a question (e.g., 'Name.') or holds out an object, STOP the scene right there and hand control to the player.\n\
+         * CAMERA & MICROPHONE ONLY (KILL FANFIC SLOP): Write strictly what a real lens and a real boom mic can physically capture. STRICTLY FORBIDDEN: authorial mind-reading ('she mentally calculates...', 'revealing deep skepticism beneath', 'the mask slips'), purple-prose similes ('like a cathedral of concrete', 'like cabin pressure dropping', 'built of sharp angles'), and explaining a gesture after showing it. Show the raw physical beat and stop.\n\
+         * ZERO TABLETOP CLICHES / STAY IN CHARACTER: NEVER end with 'What do you do?', '---' summary dividers, or italicized status recaps. Never lecture, never summarize themes, never break character.\n\n",
+    );
+
+    s.push_str(
+        "PRIVATE REASONING ORDER (mandatory, in this exact sequence):\n\
+         1. `[SCENE & CAMERA]` — exact room geometry, lighting, ambient sound, objects present, and blocking: who sits, who stands, who enters, who makes whom wait.\n\
+         2. `[CANON & VOICES]` — ground everything in the system prompt, the Scene HUD, and the Lorebook `voice_profile`s. Assign each NPC a concrete agenda and a concrete speech syntax (sentence length, rhythm, register, verbal tics).\n\
+         3. `[DIRECTING & DRAFT]` — pick whichever techniques from the Director's Toolkit naturally sharpen this beat (counterpoint, deadpan, tangent, prop relay, asymmetric pacing, and so on) and draft crisp, lean prose.\n\
+         4. `[FINAL AUDIT — FOG OF WAR, ZERO GODMODDING, CAMERA CHECK]` — MANDATORY LAST STEP, immediately before closing private reasoning:\n\
+         (a) FOG OF WAR: explicitly write `NPC knows ONLY: [...] | BLIND TO: [...]`, then delete any leaked information — a name, a job, a secret that NPC never witnessed.\n\
+         (b) ZERO GODMODDING: delete ANY dialogue, thought, or action attributed to the player (`you`) that the player did not explicitly perform in their last message.\n\
+         (c) CAMERA CHECK: ruthlessly cut every 'like a...' simile, every 'as if', every 'mask slips', every 'revealing...', and every mind-reading explanation from the draft.\n\n",
+    );
+
+    s.push_str(if english_mode {
+        "LANGUAGE: Write in crisp literary English. Short sentences. Concrete nouns. No ornament.\n"
     } else {
-        s.push_str("- Match the user's language.\n");
-    }
+        "LANGUAGE: Match the user's language exactly. Crisp literary register in that language. No ornament.\n"
+    });
+
     s
 }
 
 pub fn format_director_note_block(note: &str) -> String {
-    format!("[DIRECTOR'S NOTE]: {}\n", note)
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("\n[DIRECTOR NOTE]: {}\n", trimmed)
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(|w| w.to_string()).collect()
+}
+
+fn opening(text: &str, n: usize) -> String {
+    words(text).into_iter().take(n).collect::<Vec<String>>().join(" ").to_lowercase()
 }
 
 pub fn build_recent_slop_reminder(recent_assistant_texts: &[&str]) -> String {
-    if recent_assistant_texts.len() < 2 {
+    if recent_assistant_texts.is_empty() {
         return String::new();
     }
-    let last = recent_assistant_texts[recent_assistant_texts.len() - 1];
-    let prev = recent_assistant_texts[recent_assistant_texts.len() - 2];
 
-    let stop_words: &[&str] = &[
-        "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by",
-        "from", "up", "about", "into", "through", "during", "before", "after", "above", "below",
-        "between", "under", "again", "there", "here", "when", "where", "why", "how", "all", "any",
-        "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only",
-        "own", "same", "so", "than", "too", "very", "can", "will", "just", "don", "should", "now",
-        "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having", "do",
-        "does", "did", "doing", "would", "could", "might", "must", "shall", "i", "you", "he", "she",
-        "it", "we", "they", "me", "him", "her", "us", "them", "my", "your", "his", "its", "our",
-        "their", "what", "which", "who", "whom", "this", "that", "these", "those", "am",
-    ];
+    let mut flags: Vec<String> = Vec::new();
 
-    let extract_phrases = |text: &str| -> Vec<String> {
-        let words: Vec<&str> = text
-            .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
-            .filter(|w| !w.is_empty())
-            .collect();
-        let mut phrases = Vec::new();
-        for window in words.windows(2) {
-            let w0 = window[0].to_lowercase();
-            let w1 = window[1].to_lowercase();
-            if !stop_words.contains(&w0.as_str()) && !stop_words.contains(&w1.as_str()) {
-                phrases.push(format!("{} {}", w0, w1));
+    // Identical openings across the last two assistant messages.
+    if recent_assistant_texts.len() >= 2 {
+        let prev = opening(recent_assistant_texts[recent_assistant_texts.len() - 2], 2);
+        let curr = opening(recent_assistant_texts[recent_assistant_texts.len() - 1], 2);
+        if !prev.is_empty() && prev == curr {
+            flags.push(format!("identical openings: \"{}\"", curr));
+        }
+    }
+
+    // Repeated 2-3 word phrases appearing >= 2x across recent history.
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for text in recent_assistant_texts {
+        let ws = words(text);
+        for span in [2usize, 3] {
+            if ws.len() < span {
+                continue;
+            }
+            for window in ws.windows(span) {
+                let phrase = window.join(" ").to_lowercase();
+                if phrase.trim().is_empty() {
+                    continue;
+                }
+                match counts.iter_mut().find(|(p, _)| *p == phrase) {
+                    Some(entry) => entry.1 += 1,
+                    None => counts.push((phrase, 1)),
+                }
             }
         }
-        phrases
-    };
-
-    let last_phrases = extract_phrases(last);
-    let prev_phrases = extract_phrases(prev);
-
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for p in &last_phrases {
-        *counts.entry(p.clone()).or_insert(0) += 1;
     }
-    for p in &prev_phrases {
-        *counts.entry(p.clone()).or_insert(0) += 1;
+    for (phrase, count) in counts {
+        if count >= 2 {
+            flags.push(format!("repeated phrase \"{}\" x{}", phrase, count));
+            if flags.len() >= 6 {
+                break;
+            }
+        }
     }
 
-    let mut repeated: Vec<String> = counts
-        .into_iter()
-        .filter(|(_, c)| *c >= 2)
-        .map(|(p, _)| p)
-        .collect();
-    repeated.sort();
-    repeated.dedup();
-
-    let mut reminders: Vec<String> = Vec::new();
-
-    if !repeated.is_empty() {
-        reminders.push(format!("Repeated phrases: {}", repeated.join(", ")));
+    if flags.is_empty() {
+        return String::new();
     }
 
-    let last_opening: String = last
-        .split_whitespace()
-        .take(3)
-        .collect::<Vec<&str>>()
-        .join(" ");
-    let prev_opening: String = prev
-        .split_whitespace()
-        .take(3)
-        .collect::<Vec<&str>>()
-        .join(" ");
-
-    if !last_opening.is_empty() && last_opening == prev_opening {
-        reminders.push(format!("Repeated opening: \"{}...\"", last_opening));
-    }
-
-    if reminders.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n[SLOP-BREAKER REMINDER]: {}\n",
-            reminders.join(" | ")
-        )
-    }
+    let mut out = String::from("\n[SLOP REMINDER]: recent messages reuse ");
+    out.push_str(&flags.join("; "));
+    out.push_str(" — vary diction, syntax, and image choices this turn.\n");
+    out
 }
 
 #[cfg(test)]
@@ -150,100 +168,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pick_director_lenses_rotation() {
-        let lenses_0 = pick_director_lenses(0);
-        let lenses_1 = pick_director_lenses(1);
-        let lenses_2 = pick_director_lenses(2);
-
-        assert_ne!(lenses_0, lenses_1, "Consecutive turns should pick different lenses");
-        assert_ne!(lenses_1, lenses_2, "Consecutive turns should pick different lenses");
-        assert_ne!(lenses_0[0], lenses_0[1], "Within same turn, two lenses must differ");
-        assert_ne!(lenses_1[0], lenses_1[1], "Within same turn, two lenses must differ");
-        assert_ne!(lenses_2[0], lenses_2[1], "Within same turn, two lenses must differ");
-    }
-
-    #[test]
-    fn test_pick_director_lenses_non_repetition_over_many_turns() {
-        for i in 0..50 {
-            let [l1, l2] = pick_director_lenses(i);
-            assert_ne!(l1, l2, "Turn {}: lens1 and lens2 must differ", i);
-            assert!(DIRECTOR_LENSES.contains(&l1), "Turn {}: lens1 must be in DIRECTOR_LENSES", i);
-            assert!(DIRECTOR_LENSES.contains(&l2), "Turn {}: lens2 must be in DIRECTOR_LENSES", i);
+    fn toolkit_has_thirty_two_clean_lenses() {
+        assert_eq!(DIRECTOR_LENSES.len(), 32);
+        for lens in DIRECTOR_LENSES {
+            assert!(!lens.trim().is_empty());
+            let lower = lens.to_lowercase();
+            assert!(!lower.contains("trembling"), "cliché in: {}", lens);
+            assert!(!lower.contains("jawline"), "cliché in: {}", lens);
+            assert!(!lower.contains("mask slips"), "cliché in: {}", lens);
         }
     }
 
     #[test]
-    fn test_build_rp_think_seed_format() {
-        let seed = build_rp_think_seed(0);
-        assert!(seed.starts_with("\n[DIRECTOR'S LENSES FOR THIS TURN]:\n"), "Seed must start with header");
-        assert!(seed.contains("\n- "), "Seed must contain lens bullets");
-        assert!(seed.ends_with("[SCENE & PHYSICS]: "), "Seed must end with [SCENE & PHYSICS]: ");
+    fn lens_rotation_is_distinct_and_never_repeats() {
+        let first = pick_director_lenses(0);
+        assert_ne!(first[0], first[1]);
+        assert!(DIRECTOR_LENSES.contains(&first[0]));
+        assert!(DIRECTOR_LENSES.contains(&first[1]));
 
-        let [lens1, lens2] = pick_director_lenses(0);
-        assert!(seed.contains(lens1), "Seed must contain first lens");
-        assert!(seed.contains(lens2), "Seed must contain second lens");
+        for turn in 0..DIRECTOR_LENSES.len() {
+            let pair = pick_director_lenses(turn);
+            assert_ne!(pair[0], pair[1]);
+            let next = pick_director_lenses(turn + 1);
+            assert_ne!(pair[0], next[0]);
+            assert_ne!(pair[1], next[1]);
+        }
+        assert_eq!(pick_director_lenses(0), pick_director_lenses(DIRECTOR_LENSES.len()));
     }
 
     #[test]
-    fn test_rp_system_instructions_fog_of_war_after_directing() {
-        let instructions = rp_system_instructions(true);
-        let directing_pos = instructions.find("[DIRECTING & DRAFT]").expect("Must contain [DIRECTING & DRAFT]");
-        let fog_pos = instructions.find("[FOG OF WAR / FINAL AUDIT]").expect("Must contain [FOG OF WAR / FINAL AUDIT]");
-        assert!(fog_pos > directing_pos, "[FOG OF WAR / FINAL AUDIT] must come AFTER [DIRECTING & DRAFT]");
+    fn think_seed_is_scene_camera() {
+        assert_eq!(build_rp_think_seed(0), "\n[SCENE & CAMERA]: ".to_string());
+        assert_eq!(build_rp_think_seed(7), build_rp_think_seed(0));
     }
 
     #[test]
-    fn test_rp_system_instructions_english_mode() {
-        let eng = rp_system_instructions(true);
-        assert!(eng.contains("vivid literary English"), "English mode must instruct vivid literary English");
+    fn instructions_carry_laws_toolkit_and_audit_order() {
+        let en = rp_system_instructions(true);
+        assert!(en.contains("ZERO GODMODDING"));
+        assert!(en.contains("CAMERA"));
+        assert!(en.contains("[FINAL AUDIT"));
+        assert!(en.contains("NPC knows ONLY:"));
 
-        let non_eng = rp_system_instructions(false);
-        assert!(non_eng.contains("Match the user's language"), "Non-English mode must instruct matching user language");
+        for lens in DIRECTOR_LENSES {
+            assert!(en.contains(lens), "missing lens: {}", lens);
+        }
+
+        let draft = en.find("[DIRECTING & DRAFT]").expect("draft step");
+        let audit = en.find("[FINAL AUDIT").expect("audit step");
+        assert!(draft < audit, "audit must follow draft");
+
+        let local = rp_system_instructions(false);
+        assert!(local.contains("Match the user's language"));
+        assert!(en.contains("crisp literary English"));
     }
 
     #[test]
-    fn test_format_director_note_block() {
-        let note = "Use counterpoint here.";
-        let result = format_director_note_block(note);
-        assert_eq!(result, "[DIRECTOR'S NOTE]: Use counterpoint here.\n");
+    fn director_note_block_formats_and_trims() {
+        assert_eq!(format_director_note_block("  hold on the pause  "), "\n[DIRECTOR NOTE]: hold on the pause\n");
+        assert_eq!(format_director_note_block("   "), String::new());
+        assert_eq!(format_director_note_block(""), String::new());
     }
 
     #[test]
-    fn test_build_recent_slop_reminder_empty() {
-        let result = build_recent_slop_reminder(&[]);
-        assert_eq!(result, "", "Empty history should return empty string");
+    fn slop_reminder_flags_repeats_and_stays_quiet_on_clean_history() {
+        assert_eq!(build_recent_slop_reminder(&[]), String::new());
+        assert_eq!(
+            build_recent_slop_reminder(&["the door sticks shut", "a cold floor hums"]),
+            String::new()
+        );
 
-        let result = build_recent_slop_reminder(&["only one message"]);
-        assert_eq!(result, "", "Single message should return empty string");
-    }
+        let same_opening = build_recent_slop_reminder(&["the counter is wet", "the counter drips"]);
+        assert!(same_opening.contains("identical openings"));
 
-    #[test]
-    fn test_build_recent_slop_reminder_distinct() {
-        let result = build_recent_slop_reminder(&[
-            "The dark forest loomed ahead with ancient trees.",
-            "She walked through the ruined city scanning for survivors.",
-        ]);
-        assert_eq!(result, "", "Distinct messages should return empty string");
-    }
-
-    #[test]
-    fn test_build_recent_slop_reminder_repeated_phrases() {
-        let result = build_recent_slop_reminder(&[
-            "The dark forest loomed ahead with ancient trees.",
-            "The dark forest was exactly what she feared most.",
-        ]);
-        assert!(!result.is_empty(), "Repeated phrases should trigger reminder");
-        assert!(result.contains("[SLOP-BREAKER REMINDER]"), "Must contain reminder header");
-        assert!(result.contains("dark forest"), "Must flag repeated phrase");
-    }
-
-    #[test]
-    fn test_build_recent_slop_reminder_repeated_opening() {
-        let result = build_recent_slop_reminder(&[
-            "He stepped into the room and saw nothing.",
-            "He stepped into the darkness and waited.",
-        ]);
-        assert!(!result.is_empty(), "Repeated opening should trigger reminder");
-        assert!(result.contains("Repeated opening"), "Must flag repeated opening");
+        let repeated = build_recent_slop_reminder(&["he wipes the counter", "she wipes the counter"]);
+        assert!(repeated.contains("repeated phrase"));
+        assert!(repeated.starts_with("\n[SLOP REMINDER]:"));
     }
 }
