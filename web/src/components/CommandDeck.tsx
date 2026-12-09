@@ -10,6 +10,7 @@ interface CommandDeckProps {
   onAbort: () => void;
   isStreaming: boolean;
   isRecapping: boolean;
+  isDreaming?: boolean;
   reasoningEffort: ReasoningEffort;
   onChangeReasoningEffort: (e: ReasoningEffort) => void;
   webMode: WebMode;
@@ -67,6 +68,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
   onAbort,
   isStreaming,
   isRecapping,
+  isDreaming = false,
   reasoningEffort,
   onChangeReasoningEffort,
   webMode,
@@ -219,9 +221,13 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
               value={value}
               onChange={(e) => onChange(e.target.value)}
               onKeyDown={handleKeyDown}
-              disabled={isRecapping}
+              disabled={isRecapping || isDreaming}
               placeholder={
-                isRecapping ? 'Сжимаю старые сообщения в карточки памяти…' : 'Написать сообщение…'
+                isDreaming
+                  ? 'Сон: обновляю память мира и Fog of War…'
+                  : isRecapping
+                    ? 'Сжимаю старые сообщения в карточки памяти…'
+                    : 'Написать сообщение…'
               }
               className="flex-1 bg-transparent px-2.5 py-2 text-[16px] sm:text-[15px] leading-[1.55] text-[#F1EEE8] placeholder-[#68655E] outline-none resize-none max-h-[200px]"
             />
@@ -238,7 +244,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={!value.trim() || isRecapping}
+                disabled={!value.trim() || isRecapping || isDreaming}
                 onClick={onSend}
                 title="Отправить (Enter)"
                 className="w-10 h-10 shrink-0 flex items-center justify-center bg-[#EAE7E1] text-[#111110] hover:bg-white disabled:bg-[#232320] disabled:text-[#5C5953] transition-colors cursor-pointer disabled:cursor-not-allowed"

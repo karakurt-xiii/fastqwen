@@ -53,6 +53,7 @@ export function App() {
   const [worlds, setWorlds] = useState<WorldSummary[]>([]);
   const [world, setWorld] = useState<WorldState | null>(null);
   const [isDreaming, setIsDreaming] = useState(false);
+  const [autoDream, setAutoDream] = useState(true);
   const [torAvailable, setTorAvailable] = useState(false);
   const [temperature, setTemperature] = useState(0.85);
   const [topK, setTopK] = useState(5);
@@ -432,7 +433,7 @@ export function App() {
   const sendText = useCallback(
     async (rawText: string) => {
       const content = rawText.trim();
-      if (!content || isStreaming || isRecapping) return;
+      if (!content || isStreaming || isRecapping || isDreaming) return;
 
       // Lazily create a persisted chat only when the first message is actually sent
       let activeSession = session;
@@ -602,6 +603,22 @@ export function App() {
               setSession((prev) =>
                 prev ? { ...prev, messages: [...prev.messages, d.message] } : prev,
               );
+              if (reasoningEffort === 'rp' && autoDream) {
+                setIsDreaming(true);
+                void api
+                  .triggerMicroDream(chatId)
+                  .then((res) => {
+                    setWorld(res.world);
+                    setSession((prev) =>
+                      prev && prev.world_id !== res.world.id
+                        ? { ...prev, world_id: res.world.id }
+                        : prev,
+                    );
+                    void api.listWorlds().then(setWorlds).catch(() => {});
+                  })
+                  .catch(() => {})
+                  .finally(() => setIsDreaming(false));
+              }
             },
           },
           ctrl.signal,
@@ -637,10 +654,12 @@ export function App() {
       draftThresholdPct,
       isStreaming,
       isRecapping,
+      isDreaming,
       reasoningEffort,
       webMode,
       translateMode,
       directorNote,
+      autoDream,
       temperature,
       topK,
       minP,
@@ -973,6 +992,8 @@ export function App() {
                 world={world}
                 worlds={worlds}
                 isDreaming={isDreaming}
+                autoDream={autoDream}
+                onToggleAutoDream={setAutoDream}
                 onSelectWorld={handleSelectWorld}
                 onCreateWorld={handleCreateWorld}
                 onSaveScene={handleSaveScene}
@@ -1089,6 +1110,7 @@ export function App() {
             onAbort={handleAbort}
             isStreaming={isStreaming}
             isRecapping={isRecapping}
+            isDreaming={isDreaming}
             reasoningEffort={reasoningEffort}
             onChangeReasoningEffort={(v) => {
               setReasoningEffort(v);

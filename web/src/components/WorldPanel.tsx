@@ -59,6 +59,8 @@ export interface WorldPanelProps {
   worlds: WorldSummary[];
   isDreaming: boolean;
   isStreaming: boolean;
+  autoDream?: boolean;
+  onToggleAutoDream?: (v: boolean) => void;
   onSelectWorld: (worldId: string) => void;
   onCreateWorld: (name: string) => void;
   onSaveScene: (scene: SceneHud) => void;
@@ -96,6 +98,8 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
   worlds,
   isDreaming,
   isStreaming: _isStreaming,
+  autoDream = true,
+  onToggleAutoDream,
   onSelectWorld,
   onCreateWorld,
   onSaveScene,
@@ -239,6 +243,17 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
             <p className="truncate text-[11px] text-[#78746C]">
               {world ? world.name : 'Мир не выбран'}
             </p>
+            {onToggleAutoDream ? (
+              <label className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-[#9A968E] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoDream}
+                  onChange={(e) => onToggleAutoDream(e.target.checked)}
+                  className="accent-[#E04F26]"
+                />
+                <span>Авто-сон после каждого хода</span>
+              </label>
+            ) : null}
           </div>
           <button
             type="button"
@@ -650,6 +665,12 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
                     {entry.compiled_truth ? (
                       <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-[#BDB8AE]">
                         {entry.compiled_truth}
+                      </p>
+                    ) : null}
+
+                    {entry.voice_profile ? (
+                      <p className="text-[11px] italic text-[#9A968E] border-l-2 border-[#E04F26]/40 pl-2">
+                        Голос: {entry.voice_profile}
                       </p>
                     ) : null}
 

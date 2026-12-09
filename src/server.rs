@@ -6,8 +6,8 @@ use crate::rag::{
     retrieve_relevant_cards, ActivatedCard, ChatMsg, ChatSession, ChatStore, MemoryCard,
 };
 use crate::rp::{
-    build_recent_slop_reminder, format_director_note_block, rp_system_instructions,
-    RP_THINK_PREFILL_SEED,
+    build_recent_slop_reminder, build_rp_think_seed, format_director_note_block,
+    rp_system_instructions,
 };
 use crate::sherlock::{
     detect_sherlock_phase, extract_clarifying_questions, prompt_analysis_facts,
@@ -23,8 +23,8 @@ use crate::web_tools::{
 };
 use crate::wiki::{parse_wiki_updates, WikiStore};
 use crate::world::{
-    apply_dreaming_json, build_dreaming_prompt, build_world_system_block, extract_wikilinks,
-    LoreEntry, SceneHud, WorldStore,
+    apply_dreaming_json, build_dreaming_prompt, build_micro_dream_prompt, build_world_system_block,
+    extract_wikilinks, LoreEntry, SceneHud, WorldStore,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -475,7 +475,8 @@ fn build_qwen4_chat_prompt_with_sys_prefix(
     if effort == "off" {
         s.push_str("</think>");
     } else if effort == "rp" {
-        s.push_str(RP_THINK_PREFILL_SEED);
+        let turn_idx = messages.iter().filter(|m| m.role == "user").count();
+        s.push_str(&build_rp_think_seed(turn_idx));
     }
     (s, sys_prefix)
 }
@@ -646,7 +647,7 @@ fn think_budget_for_effort(effort: &str, max_gen: usize) -> Option<usize> {
     let base = match effort {
         "off" => return None,
         "low" => 2048usize,
-        "rp" => 2048usize,
+        "rp" => 4096usize,
         "high" => 6144usize,
         "xhigh" => 16384usize,
         _ => 6144usize,
@@ -1221,6 +1222,7 @@ fn handle_client(
                     triggers,
                     pinned: v["pinned"].as_bool().unwrap_or(false),
                     compiled_truth: truth,
+                    voice_profile: v["voice_profile"].as_str().unwrap_or("").trim().to_string(),
                     timeline: Vec::new(),
                     links,
                     updated_at: ts,
@@ -1251,6 +1253,9 @@ fn handle_client(
                         if let Some(ct) = v["compiled_truth"].as_str() {
                             e.compiled_truth = ct.to_string();
                             e.links = extract_wikilinks(ct);
+                        }
+                        if let Some(vp) = v["voice_profile"].as_str() {
+                            e.voice_profile = vp.trim().to_string();
                         }
                         e.updated_at = now_unix();
                     }
@@ -1504,7 +1509,8 @@ fn handle_client(
             return send_json(&mut stream, "200 OK", &resp);
         }
 
-        if segs.len() == 2 && segs[1] == "dream" && method == "POST" {
+        if segs.len() == 2 && (segs[1] == "dream" || segs[1] == "micro-dream") && method == "POST" {
+            let is_micro = segs[1] == "micro-dream";
             let t0 = Instant::now();
             let mut session = store.load(chat_id)?;
             let wid = match session.world_id.clone() {
@@ -1517,16 +1523,22 @@ fn handle_client(
                 }
             };
             let mut world = worlds.load_or_create(&wid, &session.title)?;
-            let recent: Vec<ChatMsg> = session.messages.iter().rev().take(12).cloned().collect::<Vec<_>>().into_iter().rev().collect();
-            let user_body = build_dreaming_prompt(&world, &session.system_prompt, &recent, session.translate_mode);
+            let take_n = if is_micro { 2 } else { 12 };
+            let recent: Vec<ChatMsg> = session.messages.iter().rev().take(take_n).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+            let user_body = if is_micro {
+                build_micro_dream_prompt(&world, &session.system_prompt, &recent, session.translate_mode)
+            } else {
+                build_dreaming_prompt(&world, &session.system_prompt, &recent, session.translate_mode)
+            };
             let dream_prompt = format!(
                 "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think></think>\n{{",
                 user_body
             );
             let prompt_ids = tok.encode(&dream_prompt, false);
             let max_ctx = eng.cfg.max_ctx;
-            let trimmed_ids = if prompt_ids.len() + 1400 > max_ctx {
-                &prompt_ids[prompt_ids.len().saturating_sub(max_ctx - 1400)..]
+            let gen_cap: usize = if is_micro { 768 } else { 1400 };
+            let trimmed_ids = if prompt_ids.len() + gen_cap + 64 > max_ctx {
+                &prompt_ids[prompt_ids.len().saturating_sub(max_ctx - gen_cap - 64)..]
             } else {
                 &prompt_ids[..]
             };
@@ -1537,7 +1549,7 @@ fn handle_client(
             let mut brace_depth: i32 = 1;
             let mut in_str = false;
             let mut esc = false;
-            for _ in 0..1280 {
+            for _ in 0..gen_cap {
                 if next_tok == tok.eos_id || next_tok == tok.im_end_id || next_tok == tok.pad_id {
                     break;
                 }
@@ -1945,7 +1957,8 @@ fn handle_client(
             let mut decode_secs: f64 = 0.0;
             let mut full_content = String::new();
             let mut full_reasoning = if effort == "rp" {
-                let seed = RP_THINK_PREFILL_SEED.trim_start().to_string();
+                let turn_idx = prompt_session.messages.iter().filter(|m| !m.archived && m.role == "user").count();
+                let seed = build_rp_think_seed(turn_idx).trim_start().to_string();
                 let _ = send_sse_event(
                     &mut stream,
                     "delta",

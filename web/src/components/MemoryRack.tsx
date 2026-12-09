@@ -54,6 +54,8 @@ interface MemoryRackProps {
   world?: WorldState | null;
   worlds?: WorldSummary[];
   isDreaming?: boolean;
+  autoDream?: boolean;
+  onToggleAutoDream?: (v: boolean) => void;
   onSelectWorld?: (worldId: string) => void;
   onCreateWorld?: (name: string) => void;
   onSaveScene?: (scene: SceneHud) => void;
@@ -94,6 +96,8 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
   world = null,
   worlds = [],
   isDreaming = false,
+  autoDream = true,
+  onToggleAutoDream,
   onSelectWorld,
   onCreateWorld,
   onSaveScene,
@@ -258,6 +262,8 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
             worlds={worlds}
             isDreaming={isDreaming}
             isStreaming={isStreaming || isRecapping}
+            autoDream={autoDream}
+            onToggleAutoDream={onToggleAutoDream}
             onSelectWorld={(id) => onSelectWorld?.(id)}
             onCreateWorld={(name) => onCreateWorld?.(name)}
             onSaveScene={(scene) => onSaveScene?.(scene)}

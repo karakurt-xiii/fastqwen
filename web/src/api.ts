@@ -83,6 +83,8 @@ export const api = {
     ),
   triggerDream: (chatId: string) =>
     jsonReq<import('./types').DreamResponse>(`/api/chats/${chatId}/dream`, { method: 'POST' }),
+  triggerMicroDream: (chatId: string) =>
+    jsonReq<import('./types').DreamResponse>(`/api/chats/${chatId}/micro-dream`, { method: 'POST' }),
 
   listChats: () => jsonReq<ChatSummaryItem[]>('/api/chats'),
 

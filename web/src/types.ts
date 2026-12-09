@@ -208,6 +208,7 @@ export interface LoreEntry {
   triggers: string[];
   pinned: boolean;
   compiled_truth: string;
+  voice_profile?: string;
   timeline: TimelineEvent[];
   links: string[];
   updated_at: number;

@@ -32,6 +32,8 @@ pub struct LoreEntry {
     #[serde(default)]
     pub compiled_truth: String,
     #[serde(default)]
+    pub voice_profile: String,
+    #[serde(default)]
     pub timeline: Vec<TimelineEvent>,
     #[serde(default)]
     pub links: Vec<String>,
@@ -556,6 +558,12 @@ pub fn build_world_system_block(
                     clip(entry.compiled_truth.trim(), 320)
                 ));
             }
+            if !entry.voice_profile.trim().is_empty() {
+                block.push_str(&format!(
+                    "  voice: {}\n",
+                    clip(entry.voice_profile.trim(), 180)
+                ));
+            }
             if !entry.timeline.is_empty() {
                 let tail: Vec<String> = entry
                     .timeline
@@ -635,7 +643,7 @@ pub fn build_dreaming_prompt(
              \"present_characters\": [\"...\"],\n    \"absent_characters\": [\"...\"],\n    \
              \"active_hooks\": [\"...\"],\n    \"notes\": \"...\"\n  },\n  \"upsert_entries\": [\n    {\n      \
              \"name\": \"...\",\n      \"kind\": \"character|location|faction|item|event|rule\",\n      \
-             \"triggers\": [\"...\"],\n      \"compiled_truth\": \"...\",\n      \"new_events\": [\n        \
+             \"triggers\": [\"...\"],\n      \"compiled_truth\": \"...\",\n      \"voice_profile\": \"(for CHARACTER: speech cadence, jargon/profanity/formality, physical habit while speaking)\",\n      \"new_events\": [\n        \
              { \"event\": \"...\", \"witnesses\": [\"...\"] }\n      ]\n    }\n  ]\n}\n",
         );
     } else {
@@ -648,11 +656,51 @@ pub fn build_dreaming_prompt(
             "{\n  \"scene\": {\n    \"location\": \"...\",\n    \"time\": \"...\",\n    \
              \"present_characters\": [\"...\"],\n    \"absent_characters\": [\"...\"],\n    \
              \"active_hooks\": [\"...\"],\n    \"notes\": \"...\"\n  },\n  \"upsert_entries\": [\n    {\n      \
-             \"name\": \"...\",\n      \"kind\": \"character|location|faction|item|event|rule\",\n      \
-             \"triggers\": [\"...\"],\n      \"compiled_truth\": \"...\",\n      \"new_events\": [\n        \
+             \"name\": \"...\",\n      \"kind\": \"CHARACTER|LOCATION|FACTION|ITEM|LORE\",\n      \
+             \"triggers\": [\"...\"],\n      \"compiled_truth\": \"...\",\n      \"voice_profile\": \"(для CHARACTER: темп речи, мат/жаргон/сухость, привычка рук/взгляда)\",\n      \"new_events\": [\n        \
              { \"event\": \"...\", \"witnesses\": [\"...\"] }\n      ]\n    }\n  ]\n}\n",
         );
     }
+    p
+}
+
+/// Fast delta-only Micro-Dream prompt run right after each RP turn (~3-5s):
+/// updates ONLY what changed in the last exchange (Scene HUD, who entered/left,
+/// who witnessed/learned what for Fog of War, and voice_profile of newly introduced characters).
+pub fn build_micro_dream_prompt(
+    world: &WorldState,
+    system_prompt: &str,
+    last_exchange: &[ChatMsg],
+    english_mode: bool,
+) -> String {
+    let mut p = String::new();
+    p.push_str("=== MICRO-DREAM (fast 1-turn delta update) ===\n");
+    if !system_prompt.trim().is_empty() {
+        p.push_str("SETTING: ");
+        p.push_str(&clip(system_prompt.trim(), 900));
+        p.push_str("\n\n");
+    }
+    p.push_str("CURRENT SCENE HUD:\n");
+    p.push_str(&serde_json::to_string(&world.scene).unwrap_or_default());
+    p.push_str("\nKNOWN ENTITIES: ");
+    let names: Vec<&str> = world.entries.iter().map(|e| e.name.as_str()).collect();
+    p.push_str(&if names.is_empty() { "(none)".to_string() } else { names.join(", ") });
+    p.push_str("\n\nLAST TURN:\n");
+    for m in last_exchange {
+        let body = if english_mode && !m.original_en.is_empty() {
+            m.original_en.as_str()
+        } else {
+            m.content.as_str()
+        };
+        p.push_str(&format!("{}: {}\n", m.role, clip(body.trim(), 1400)));
+    }
+    p.push_str(
+        "\nReturn ONLY a tiny, strict JSON delta (no prose, no fences). Keep every string ultra-brief (<= 15 words) so the entire JSON fits under 300 tokens. \
+Include ONLY changed scene fields and ONLY characters/locations/items that changed or newly appeared in LAST TURN (1 to 3 entries max). \
+Always record `witnesses` accurately for Fog of War (ONLY characters physically present in the room saw/heard the event), and capture `voice_profile` for any newly introduced character.\n\
+Schema:\n\
+{\"scene\":{\"location\":\"...\",\"time\":\"...\",\"present_characters\":[...],\"absent_characters\":[...],\"active_hooks\":[...],\"notes\":\"...\"},\"upsert_entries\":[{\"name\":\"...\",\"kind\":\"CHARACTER|LOCATION|ITEM|LORE|FACTION\",\"triggers\":[...],\"compiled_truth\":\"...\",\"voice_profile\":\"...\",\"new_events\":[{\"event\":\"...\",\"witnesses\":[...]}]}]}\n",
+    );
     p
 }
 
@@ -737,6 +785,12 @@ pub fn apply_dreaming_json(world: &mut WorldState, raw_output: &str) -> Result<(
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let voice_profile = item
+                .get("voice_profile")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
 
             let mut new_events: Vec<TimelineEvent> = Vec::new();
             if let Some(arr) = item.get("new_events").and_then(|v| v.as_array()) {
@@ -781,6 +835,9 @@ pub fn apply_dreaming_json(world: &mut WorldState, raw_output: &str) -> Result<(
                     if !compiled_truth.is_empty() {
                         entry.compiled_truth = compiled_truth.clone();
                     }
+                    if !voice_profile.is_empty() {
+                        entry.voice_profile = voice_profile.clone();
+                    }
                     for ev in new_events {
                         entry.timeline.push(ev);
                         events_added += 1;
@@ -804,6 +861,7 @@ pub fn apply_dreaming_json(world: &mut WorldState, raw_output: &str) -> Result<(
                         triggers,
                         pinned: false,
                         compiled_truth,
+                        voice_profile,
                         timeline,
                         links: Vec::new(),
                         updated_at: now,
@@ -874,6 +932,7 @@ mod tests {
                     triggers: vec!["виктор".into(), "detective".into()],
                     pinned: false,
                     compiled_truth: "Hiding at [[Red Tavern]] with an injured shoulder.".into(),
+                    voice_profile: "clipped, dry noir cadence".into(),
                     timeline: vec![],
                     links: vec!["Red Tavern".into()],
                     updated_at: 0,
@@ -885,6 +944,7 @@ mod tests {
                     triggers: vec!["таверна".into()],
                     pinned: false,
                     compiled_truth: "Burned down on the docks.".into(),
+                    voice_profile: String::new(),
                     timeline: vec![],
                     links: vec![],
                     updated_at: 0,
@@ -896,6 +956,7 @@ mod tests {
                     triggers: vec![],
                     pinned: true,
                     compiled_truth: "No one leaves after midnight.".into(),
+                    voice_profile: String::new(),
                     timeline: vec![],
                     links: vec![],
                     updated_at: 0,
