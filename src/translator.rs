@@ -316,17 +316,54 @@ impl TranslatorClient {
     }
 
     pub fn translate_en_to_ru(&self, text: &str) -> Result<String> {
+        self.translate_en_to_ru_stream(text, |_| {})
+    }
+
+    /// Translate long English text paragraph-by-paragraph so long outputs never hit timeouts
+    /// or max_tokens, invoking `on_progress` with the accumulated Russian text after each chunk.
+    pub fn translate_en_to_ru_stream<F>(&self, text: &str, mut on_progress: F) -> Result<String>
+    where
+        F: FnMut(&str),
+    {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Ok(String::new());
         }
         let (protected, blocks) = protect_code_and_math(trimmed);
-        let prompt = format!(
-            "Translate the following segment into Russian, without additional explanation. Preserve the tone, humor, markdown formatting, headings, lists, and keep every [[FQ_CODE_N]] placeholder completely unchanged.\n\n{}",
-            protected
-        );
-        let translated = self.call_translate(&prompt)?;
-        Ok(restore_code_and_math(&translated, &blocks))
+
+        // Group paragraphs into chunks of ~900 chars each for fast, reliable CPU translation
+        let mut chunks: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for para in protected.split("\n\n") {
+            let p = para.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if !cur.is_empty() && cur.len() + p.len() + 2 > 900 {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push_str("\n\n");
+            }
+            cur.push_str(p);
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+
+        let mut out_parts: Vec<String> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let prompt = format!(
+                "Translate the following segment into Russian, without additional explanation. Preserve the tone, humor, markdown formatting, headings, lists, and keep every [[FQ_CODE_N]] placeholder completely unchanged.\n\n{}",
+                chunk
+            );
+            let translated = self.call_translate(&prompt)?;
+            out_parts.push(restore_code_and_math(&translated, &blocks));
+            let joined = out_parts.join("\n\n");
+            on_progress(&joined);
+        }
+
+        Ok(out_parts.join("\n\n"))
     }
 }
 

@@ -236,6 +236,9 @@ export const api = {
           case 'translate_status':
             callbacks.onTranslateStatus?.(parsed);
             break;
+          case 'translate_chunk':
+            callbacks.onTranslateChunk?.(parsed);
+            break;
           case 'done':
             callbacks.onDone?.(parsed);
             break;

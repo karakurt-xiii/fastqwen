@@ -151,6 +151,7 @@ export interface StreamCallbacks {
     elapsed_ms: number;
   }) => void;
   onTranslateStatus?: (data: { stage: 'ru_to_en' | 'en_to_ru' }) => void;
+  onTranslateChunk?: (data: { content: string }) => void;
   onDone?: (data: {
     message: ChatMsg;
     active_tokens: number;

@@ -1856,7 +1856,13 @@ fn handle_client(
 
             let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
                 let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
-                match translator.translate_en_to_ru(&full_content) {
+                match translator.translate_en_to_ru_stream(&full_content, |ru_so_far| {
+                    let _ = send_sse_event(
+                        &mut stream,
+                        "translate_chunk",
+                        &serde_json::json!({ "content": ru_so_far }).to_string(),
+                    );
+                }) {
                     Ok(ru) => (ru, full_content),
                     Err(e) => {
                         eprintln!("[translator] EN->RU failed: {}", e);

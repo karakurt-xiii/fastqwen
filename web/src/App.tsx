@@ -567,6 +567,17 @@ export function App() {
                 ),
               );
             },
+            onTranslateStatus: (d) => {
+              if (d.stage === 'ru_to_en') {
+                showToast('Перевод вопроса RU → EN...');
+              } else if (d.stage === 'en_to_ru') {
+                showToast('Перевод ответа EN → RU...');
+              }
+            },
+            onTranslateChunk: (d) => {
+              pendingContentRef.current = '';
+              setStreamContent(d.content);
+            },
             onDone: (d) => {
               setLiveTokS(d.tok_s);
               setActiveTokens(d.active_tokens);
