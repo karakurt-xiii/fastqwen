@@ -2054,6 +2054,35 @@ impl Qwen4Engine {
         }
         self.token_history.truncate(start_pos + n_accepted);
     }
+
+    /// Temporarily free the ~3.8 GB hot-expert VRAM cache so an external GPU translator
+    /// (Gemma-4-E4B) can run at ~100 tok/s in VRAM without touching Qwen 4's KV/SSM context.
+    pub fn suspend_expert_cache_vram(&mut self) -> Result<()> {
+        unsafe { fg_cuda_stream_sync(self.stream) };
+        if !self.graph_doorbell.is_null() {
+            unsafe { fg_cuda_graph_destroy(self.graph_doorbell) };
+            self.graph_doorbell = std::ptr::null_mut();
+        }
+        if !self.graph_verify.is_null() {
+            unsafe { fg_cuda_graph_destroy(self.graph_verify) };
+            self.graph_verify = std::ptr::null_mut();
+            self.graph_verify_b = 0;
+        }
+        if let Some(ref mut cache) = self.expert_cache {
+            cache.suspend_vram()?;
+        }
+        Ok(())
+    }
+
+    /// Re-allocate the hot-expert VRAM cache and re-upload all previously warm experts from RAM (~0.35s).
+    pub fn resume_expert_cache_vram(&mut self) -> Result<()> {
+        let layers = &self.layers;
+        if let Some(ref mut cache) = self.expert_cache {
+            cache.resume_vram(|l| (layers[l].gate_up_exps.ptr, layers[l].down_exps.ptr))?;
+        }
+        self.slot_table_dirty = true;
+        Ok(())
+    }
 }
 
 pub fn sample_argmax(logits: &[f32]) -> i32 {

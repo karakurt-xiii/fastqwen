@@ -1389,10 +1389,14 @@ fn handle_client(
                     r#"{"stage":"ru_to_en"}"#,
                 );
                 let mut ps = session.clone();
-                if let Ok(en_q) = translator.translate_ru_to_en(&req.content) {
-                    if let Some(last_u) = ps.messages.last_mut() {
-                        last_u.content = en_q;
+                if eng.suspend_expert_cache_vram().is_ok() {
+                    if let Ok(en_q) = translator.translate_ru_to_en(&req.content) {
+                        if let Some(last_u) = ps.messages.last_mut() {
+                            last_u.content = en_q;
+                        }
                     }
+                    translator.stop();
+                    let _ = eng.resume_expert_cache_vram();
                 }
                 for m in &mut ps.messages {
                     if m.role == "assistant" && !m.original_en.is_empty() {
@@ -1535,7 +1539,21 @@ fn handle_client(
                 let hit_pct = eng.expert_cache.as_ref().map_or(0.0, |c| c.hit_rate_pct());
                 let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
                     let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
-                    match translator.translate_en_to_ru(&full_content) {
+                    let res = if eng.suspend_expert_cache_vram().is_ok() {
+                        let r = translator.translate_en_to_ru_stream(&full_content, |ru_so_far| {
+                            let _ = send_sse_event(
+                                &mut stream,
+                                "translate_chunk",
+                                &serde_json::json!({ "content": ru_so_far }).to_string(),
+                            );
+                        });
+                        translator.stop();
+                        let _ = eng.resume_expert_cache_vram();
+                        r
+                    } else {
+                        Err(anyhow::anyhow!("Failed to suspend VRAM cache"))
+                    };
+                    match res {
                         Ok(ru) => (ru, full_content),
                         Err(e) => {
                             eprintln!("[translator] EN->RU failed: {}", e);
@@ -1856,13 +1874,21 @@ fn handle_client(
 
             let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
                 let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
-                match translator.translate_en_to_ru_stream(&full_content, |ru_so_far| {
-                    let _ = send_sse_event(
-                        &mut stream,
-                        "translate_chunk",
-                        &serde_json::json!({ "content": ru_so_far }).to_string(),
-                    );
-                }) {
+                let res = if eng.suspend_expert_cache_vram().is_ok() {
+                    let r = translator.translate_en_to_ru_stream(&full_content, |ru_so_far| {
+                        let _ = send_sse_event(
+                            &mut stream,
+                            "translate_chunk",
+                            &serde_json::json!({ "content": ru_so_far }).to_string(),
+                        );
+                    });
+                    translator.stop();
+                    let _ = eng.resume_expert_cache_vram();
+                    r
+                } else {
+                    Err(anyhow::anyhow!("Failed to suspend VRAM cache"))
+                };
+                match res {
                     Ok(ru) => (ru, full_content),
                     Err(e) => {
                         eprintln!("[translator] EN->RU failed: {}", e);

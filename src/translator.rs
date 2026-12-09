@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -58,7 +58,7 @@ pub fn protect_code_and_math(input: &str) -> (String, Vec<String>) {
             }
         }
 
-        // 4. Inline math: $...$ (avoid matching currency like "$100" by requiring closing $ on same line and non-space after opening $)
+        // 4. Inline math: $...$
         if bytes[i] == b'$' && i + 1 < n && !bytes[i + 1].is_ascii_whitespace() && bytes[i + 1] != b'$' {
             if let Some(rel_end) = input[i + 1..].find('$') {
                 let inner = &input[i + 1..i + 1 + rel_end];
@@ -94,7 +94,6 @@ pub fn restore_code_and_math(translated: &str, blocks: &[String]) -> String {
             res = res.replace(&exact, block);
             continue;
         }
-        // Fallback for minor spacing inserted by translator
         let spaced = format!("[[ FQ_CODE_{idx} ]]");
         if res.contains(&spaced) {
             res = res.replace(&spaced, block);
@@ -122,22 +121,19 @@ impl TranslatorClient {
 
     fn find_model(&self) -> Option<PathBuf> {
         let models_dir = self.base_dir.join("translator").join("models");
-        let preferred = [
-            "HY-MT1.5-1.8B-Q4_K_M.gguf",
-            "translategemma-4b-it.Q4_K_M.gguf",
-        ];
-        for name in preferred {
-            let p = models_dir.join(name);
-            if p.exists() {
-                return Some(p);
-            }
-        }
         if let Ok(rd) = std::fs::read_dir(&models_dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("gguf") {
-                    return Some(p);
-                }
+            let mut ggufs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("gguf"))
+                .collect();
+            // Prefer Gemma-4-E4B first
+            ggufs.sort_by_key(|p| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+                if name.contains("gemma-4-e4b") { 0 } else { 1 }
+            });
+            if let Some(first) = ggufs.into_iter().next() {
+                return Some(first);
             }
         }
         None
@@ -147,20 +143,15 @@ impl TranslatorClient {
         self.server_exe().exists() && self.find_model().is_some()
     }
 
-    pub fn model_name(&self) -> Option<String> {
-        self.find_model()
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-    }
-
     fn health_ok(&self) -> bool {
         let addr = format!("{TRANSLATOR_HOST}:{TRANSLATOR_PORT}");
         let Ok(mut s) = TcpStream::connect_timeout(
             &addr.parse().unwrap(),
-            Duration::from_millis(400),
+            Duration::from_millis(300),
         ) else {
             return false;
         };
-        let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+        let _ = s.set_read_timeout(Some(Duration::from_millis(600)));
         let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         if s.write_all(req.as_bytes()).is_err() {
             return false;
@@ -171,6 +162,7 @@ impl TranslatorClient {
         head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
     }
 
+    /// Start GPU-accelerated llama-server (with PLE/token_embd in RAM so active 4B layers fit in ~2.6 GB VRAM).
     pub fn ensure_running(&self) -> Result<()> {
         if self.health_ok() {
             return Ok(());
@@ -188,12 +180,10 @@ impl TranslatorClient {
         })?;
 
         let mut guard = self.child.lock().unwrap();
-        // Double-check after acquiring lock
         if self.health_ok() {
             return Ok(());
         }
 
-        // Clean up any exited child
         if let Some(ref mut ch) = *guard {
             if let Ok(Some(_)) = ch.try_wait() {
                 *guard = None;
@@ -202,7 +192,7 @@ impl TranslatorClient {
 
         if guard.is_none() {
             eprintln!(
-                "[translator] Starting CPU-only llama-server on {}:{} with {}",
+                "[translator] Starting GPU llama-server on {}:{} with {}",
                 TRANSLATOR_HOST,
                 TRANSLATOR_PORT,
                 model.file_name().unwrap_or_default().to_string_lossy()
@@ -215,14 +205,20 @@ impl TranslatorClient {
                 TRANSLATOR_HOST,
                 "--port",
                 &TRANSLATOR_PORT.to_string(),
-                "--device",
-                "none",
-                "--n-gpu-layers",
-                "0",
+                "-ngl",
+                "99",
+                "-ot",
+                ".*per_layer.*=CPU",
+                "-ot",
+                "token_embd=CPU",
                 "--threads",
                 "6",
                 "--ctx-size",
                 "4096",
+                "--flash-attn",
+                "on",
+                "--reasoning-budget",
+                "0",
                 "--log-disable",
             ])
             .stdin(Stdio::null())
@@ -246,16 +242,32 @@ impl TranslatorClient {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if self.health_ok() {
-                eprintln!("[translator] Ready on {}:{}", TRANSLATOR_HOST, TRANSLATOR_PORT);
+                eprintln!("[translator] GPU translator ready on {}:{}", TRANSLATOR_HOST, TRANSLATOR_PORT);
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(150));
         }
 
         Err(anyhow!("Translator server failed to become healthy within 30s"))
     }
 
-    fn call_translate(&self, prompt: &str) -> Result<String> {
+    /// Stop llama-server cleanly so 100% of its VRAM is immediately freed for Qwen 4's hot-expert cache.
+    pub fn stop(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(ref mut ch) = *guard {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            *guard = None;
+        }
+        // Brief settle for Windows WDDM to reclaim VRAM pages
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    fn call_translate_stream<F>(&self, prompt: &str, mut on_token: F) -> Result<String>
+    where
+        F: FnMut(&str),
+    {
         self.ensure_running()?;
         let addr = format!("{TRANSLATOR_HOST}:{TRANSLATOR_PORT}");
         let body_str = json!({
@@ -263,10 +275,11 @@ impl TranslatorClient {
             "messages": [
                 { "role": "user", "content": prompt }
             ],
-            "temperature": 0.1,
+            "temperature": 0.25,
             "top_p": 0.9,
-            "max_tokens": 2048,
-            "stream": false
+            "max_tokens": 3072,
+            "stream": true,
+            "chat_template_kwargs": { "enable_thinking": false }
         })
         .to_string();
 
@@ -280,25 +293,46 @@ impl TranslatorClient {
         s.write_all(http_req.as_bytes())?;
         s.flush()?;
 
-        let mut raw = Vec::new();
-        s.read_to_end(&mut raw)?;
-        let raw_str = String::from_utf8_lossy(&raw);
-        let body_part = raw_str
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b)
-            .unwrap_or(&raw_str);
-        let resp: Value = serde_json::from_str(body_part.trim())
-            .with_context(|| format!("Failed to parse translator JSON: {}", &body_part[..body_part.len().min(200)]))?;
-
-        let text = resp["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if text.is_empty() {
-            return Err(anyhow!("Translator returned empty response"));
+        let mut reader = BufReader::new(s);
+        // Skip HTTP headers
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
         }
-        Ok(text)
+
+        let mut full = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if let Some(data) = trimmed.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload == "[DONE]" {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                    if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+                        if !delta.is_empty() {
+                            full.push_str(delta);
+                            on_token(&full);
+                        }
+                    }
+                }
+            }
+        }
+
+        let res = full.trim().to_string();
+        if res.is_empty() {
+            return Err(anyhow!("Translator returned empty stream"));
+        }
+        Ok(res)
     }
 
     pub fn translate_ru_to_en(&self, text: &str) -> Result<String> {
@@ -308,19 +342,14 @@ impl TranslatorClient {
         }
         let (protected, blocks) = protect_code_and_math(trimmed);
         let prompt = format!(
-            "Translate the following segment into English, without additional explanation. Preserve all markdown formatting and keep every [[FQ_CODE_N]] placeholder completely unchanged.\n\n{}",
+            "Translate the following Russian text into natural, idiomatic English. Preserve all markdown formatting and keep every [[FQ_CODE_N]] placeholder completely unchanged. Output ONLY the English translation with no commentary.\n\n{}",
             protected
         );
-        let translated = self.call_translate(&prompt)?;
+        let translated = self.call_translate_stream(&prompt, |_| {})?;
         Ok(restore_code_and_math(&translated, &blocks))
     }
 
-    pub fn translate_en_to_ru(&self, text: &str) -> Result<String> {
-        self.translate_en_to_ru_stream(text, |_| {})
-    }
-
-    /// Translate long English text paragraph-by-paragraph so long outputs never hit timeouts
-    /// or max_tokens, invoking `on_progress` with the accumulated Russian text after each chunk.
+    /// Translate full English response into literary Russian in one full-context pass with live streaming!
     pub fn translate_en_to_ru_stream<F>(&self, text: &str, mut on_progress: F) -> Result<String>
     where
         F: FnMut(&str),
@@ -330,50 +359,26 @@ impl TranslatorClient {
             return Ok(String::new());
         }
         let (protected, blocks) = protect_code_and_math(trimmed);
-
-        // Group paragraphs into chunks of ~900 chars each for fast, reliable CPU translation
-        let mut chunks: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for para in protected.split("\n\n") {
-            let p = para.trim();
-            if p.is_empty() {
-                continue;
+        let prompt = format!(
+            "Ты — профессиональный художественный переводчик с английского на русский. Переведи следующий текст целиком на живой, естественный, литературный русский язык без канцелярита, кальки и грамматических ошибок. Сохрани стиль, чёрный юмор, интонацию, все заголовки, списки и markdown-разметку, а также оставь все плейсхолдеры [[FQ_CODE_N]] без изменений. Выведи ТОЛЬКО сам перевод без вступлений и комментариев.\n\n{}",
+            protected
+        );
+        let mut last_emit = Instant::now();
+        let translated = self.call_translate_stream(&prompt, |so_far| {
+            if last_emit.elapsed() >= Duration::from_millis(80) {
+                on_progress(&restore_code_and_math(so_far, &blocks));
+                last_emit = Instant::now();
             }
-            if !cur.is_empty() && cur.len() + p.len() + 2 > 900 {
-                chunks.push(std::mem::take(&mut cur));
-            }
-            if !cur.is_empty() {
-                cur.push_str("\n\n");
-            }
-            cur.push_str(p);
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
-
-        let mut out_parts: Vec<String> = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let prompt = format!(
-                "Translate the following segment into Russian, without additional explanation. Preserve the tone, humor, markdown formatting, headings, lists, and keep every [[FQ_CODE_N]] placeholder completely unchanged.\n\n{}",
-                chunk
-            );
-            let translated = self.call_translate(&prompt)?;
-            out_parts.push(restore_code_and_math(&translated, &blocks));
-            let joined = out_parts.join("\n\n");
-            on_progress(&joined);
-        }
-
-        Ok(out_parts.join("\n\n"))
+        })?;
+        let final_ru = restore_code_and_math(&translated, &blocks);
+        on_progress(&final_ru);
+        Ok(final_ru)
     }
 }
 
 impl Drop for TranslatorClient {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(ref mut ch) = *guard {
-                let _ = ch.kill();
-            }
-        }
+        self.stop();
     }
 }
 

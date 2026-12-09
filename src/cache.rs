@@ -403,4 +403,50 @@ impl ElasticExpertCache {
             }
         }
     }
+
+    /// Instantly free the ~3.8 GB hot-expert VRAM slab pools (`cudaFree`, ~1 ms) while keeping
+    /// `slot_owner` and `meta` intact so we can temporarily run a GPU translator in VRAM.
+    pub fn suspend_vram(&mut self) -> Result<()> {
+        self.sync_pending_promo();
+        self.pool_q6.vram_gate_up = CudaBuf::alloc(64)?;
+        self.pool_q6.vram_down = CudaBuf::alloc(64)?;
+        self.pool_q4.vram_gate_up = CudaBuf::alloc(64)?;
+        self.pool_q4.vram_down = CudaBuf::alloc(64)?;
+        Ok(())
+    }
+
+    /// Re-allocate the hot-expert VRAM slab pools and re-upload every previously cached expert
+    /// from System RAM over PCIe (~0.35s for 3.8 GB), restoring 100% cache warmth.
+    pub fn resume_vram<F>(&mut self, get_ram_ptrs: F) -> Result<()>
+    where
+        F: Fn(usize) -> (*const u8, *const u8),
+    {
+        self.pool_q6.vram_gate_up = CudaBuf::alloc((self.pool_q6.n_slots * self.pool_q6.gate_up_stride).max(64))?;
+        self.pool_q6.vram_down = CudaBuf::alloc((self.pool_q6.n_slots * self.pool_q6.down_stride).max(64))?;
+        self.pool_q4.vram_gate_up = CudaBuf::alloc((self.pool_q4.n_slots * self.pool_q4.gate_up_stride).max(64))?;
+        self.pool_q4.vram_down = CudaBuf::alloc((self.pool_q4.n_slots * self.pool_q4.down_stride).max(64))?;
+
+        let stream = self.copy_stream;
+        let restore_pool = |pool: &ExpertPool| {
+            for (slot, owner) in pool.slot_owner.iter().enumerate() {
+                if let Some((layer, eid)) = *owner {
+                    let (ram_gu, ram_dn) = get_ram_ptrs(layer);
+                    unsafe {
+                        let src_gu = ram_gu.add(eid * pool.gate_up_stride) as *const c_void;
+                        let dst_gu = (pool.vram_gate_up.ptr as *mut u8).add(slot * pool.gate_up_stride) as *mut c_void;
+                        fg_cuda_memcpy_h2d_async(dst_gu, src_gu, pool.gate_up_stride, stream);
+
+                        let src_dn = ram_dn.add(eid * pool.down_stride) as *const c_void;
+                        let dst_dn = (pool.vram_down.ptr as *mut u8).add(slot * pool.down_stride) as *mut c_void;
+                        fg_cuda_memcpy_h2d_async(dst_dn, src_dn, pool.down_stride, stream);
+                    }
+                }
+            }
+        };
+
+        restore_pool(&self.pool_q6);
+        restore_pool(&self.pool_q4);
+        unsafe { fg_cuda_stream_sync(stream) };
+        Ok(())
+    }
 }
