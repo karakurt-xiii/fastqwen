@@ -1980,7 +1980,7 @@ __global__ void qsa_kv_store_q8_kernel(
 __global__ void qsa_indexer_store_raw_kernel(
     const float* __restrict__ k_raw_in,    // [batch, 128]
     const int32_t* __restrict__ positions,
-    __half* __restrict__ k_raw_cache,      // [16, 128] ring buffer
+    __half* __restrict__ k_raw_cache,      // [64, 128] ring buffer
     int idx_dim,
     int cache_cap,
     int batch
@@ -1988,7 +1988,7 @@ __global__ void qsa_indexer_store_raw_kernel(
     int tid = threadIdx.x; // 128 threads
     int b = blockIdx.x;
     if (b >= batch || tid >= idx_dim) return;
-    int pos = positions[b] & 15;
+    int pos = positions[b] & 63;
     k_raw_cache[(size_t)pos * idx_dim + tid] = __float2half(k_raw_in[(size_t)b * idx_dim + tid]);
 }
 
@@ -2043,13 +2043,13 @@ __global__ void qsa_indexer_pool_and_q_kernel(
             qh[tid] = buf[tid];
         }
     } else if ((pos & 3) == 3) {
-        // Block (pos / 4) just completed: average 4 raw keys from 16-slot ring buffer, RMSNorm, IMRoPE!
+        // Block (pos / 4) just completed: average 4 raw keys from 64-slot ring buffer, RMSNorm, IMRoPE!
         int p0 = pos - 3;
         float avg = 0.25f * (
-            __half2float(k_raw_cache[(size_t)((p0 + 0) & 15) * idx_dim + tid]) +
-            __half2float(k_raw_cache[(size_t)((p0 + 1) & 15) * idx_dim + tid]) +
-            __half2float(k_raw_cache[(size_t)((p0 + 2) & 15) * idx_dim + tid]) +
-            __half2float(k_raw_cache[(size_t)((p0 + 3) & 15) * idx_dim + tid])
+            __half2float(k_raw_cache[(size_t)((p0 + 0) & 63) * idx_dim + tid]) +
+            __half2float(k_raw_cache[(size_t)((p0 + 1) & 63) * idx_dim + tid]) +
+            __half2float(k_raw_cache[(size_t)((p0 + 2) & 63) * idx_dim + tid]) +
+            __half2float(k_raw_cache[(size_t)((p0 + 3) & 63) * idx_dim + tid])
         );
         float sq = warp_reduce_sum(avg * avg);
         if (lane == 0) smem[wid] = sq;

@@ -71,13 +71,31 @@ fn summary_of(content: &str) -> String {
     String::new()
 }
 
+fn is_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "что" | "как" | "это" | "его" | "ему" | "её" | "ее" | "они" | "она" | "оно" | "для" | "при"
+            | "про" | "без" | "над" | "под" | "или" | "если" | "чтобы" | "чтоб" | "когда" | "тогда"
+            | "потом" | "потому" | "очень" | "просто" | "только" | "даже" | "все" | "всё" | "всех"
+            | "всего" | "этого" | "этом" | "этой" | "эту" | "эти" | "так" | "там" | "тут" | "здесь"
+            | "уже" | "еще" | "ещё" | "раз" | "два" | "три" | "был" | "была" | "было" | "были"
+            | "быть" | "будет" | "есть" | "нет" | "них" | "ним" | "ней" | "нам" | "вам" | "вас"
+            | "нас" | "мне" | "меня" | "тебе" | "тебя" | "себя" | "себе" | "свой" | "свою" | "свои"
+            | "который" | "которая" | "которое" | "которые" | "может" | "можно" | "надо" | "нужно"
+            | "после" | "перед" | "через" | "между" | "теперь" | "сейчас" | "всегда" | "никогда"
+            | "the" | "and" | "for" | "that" | "this" | "with" | "from" | "are" | "was" | "were"
+            | "have" | "has" | "had" | "not" | "but" | "you" | "your" | "about" | "into" | "just"
+            | "like" | "what" | "when" | "where" | "which" | "who" | "how" | "why" | "can" | "will"
+    )
+}
+
 fn tokenize(text: &str) -> Vec<String> {
     text.chars()
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .to_lowercase()
         .split_whitespace()
-        .filter(|t| t.chars().count() >= 3)
+        .filter(|t| t.chars().count() >= 4 && !is_stopword(t))
         .map(|t| t.to_string())
         .collect()
 }
@@ -314,7 +332,9 @@ impl WikiStore {
     }
 
     pub fn retrieve_relevant_pages(&self, query: &str, max_pages: usize) -> Vec<(WikiPage, u32)> {
-        let qtokens = tokenize(query);
+        let mut qtokens = tokenize(query);
+        qtokens.sort();
+        qtokens.dedup();
         let mut scored: Vec<(WikiPage, u32)> = Vec::new();
         for summary in self.list_pages() {
             let page = match self.read_page(&summary.slug) {
@@ -325,17 +345,30 @@ impl WikiStore {
             let title_tokens: Vec<String> = tokenize(&page.title);
             let content_tokens: Vec<String> = tokenize(&page.content);
             let mut score: u32 = 0;
+            let mut title_or_slug_hit = false;
+            let mut distinct_hits: u32 = 0;
             for qt in &qtokens {
+                let mut matched_this = false;
                 if slug_tokens.iter().any(|t| token_matches(t, qt)) {
-                    score += 3;
+                    score += 5;
+                    title_or_slug_hit = true;
+                    matched_this = true;
                 }
                 if title_tokens.iter().any(|t| token_matches(t, qt)) {
-                    score += 2;
+                    score += 4;
+                    title_or_slug_hit = true;
+                    matched_this = true;
                 }
                 let hits = content_tokens.iter().filter(|t| token_matches(t, qt)).count();
-                score += hits.min(4) as u32;
+                if hits > 0 {
+                    score += hits.min(3) as u32;
+                    matched_this = true;
+                }
+                if matched_this {
+                    distinct_hits += 1;
+                }
             }
-            if score > 0 {
+            if title_or_slug_hit || (distinct_hits >= 3 && score >= 8) {
                 scored.push((page, score));
             }
         }
@@ -350,11 +383,8 @@ impl WikiStore {
             return String::new();
         }
         let mut out = String::from("[LLM WIKI]\nRelevant pages from the local wiki:\n");
-        for (page, score) in &pages {
-            let header = format!(
-                "\n## {} ({}, score {})\n",
-                page.title, page.slug, score
-            );
+        for (page, _score) in &pages {
+            let header = format!("\n## {} ({})\n", page.title, page.slug);
             if out.len() + header.len() >= BLOCK_MAX {
                 break;
             }

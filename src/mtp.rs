@@ -124,7 +124,7 @@ impl MtpHead {
         let kv_elems = max_ctx * n_head_kv * head_dim;
         let kv_scale_bytes = max_ctx * n_head_kv * (head_dim / 32) * 2;
         let kv_buf_bytes = kv_elems + kv_scale_bytes;
-        let idx_raw_bytes = 16 * 128 * 2;
+        let idx_raw_bytes = 64 * 128 * 2;
         let idx_pool_bytes = ((max_ctx + 3) / 4) * 128 * 2;
 
         let qsa = QsaLayerWeights {
@@ -423,7 +423,8 @@ impl MtpHead {
         let len = prompt_ids.len();
         let hc_bytes = eng.cfg.hc_count * eng.cfg.n_embd * 4;
         let prev_chunk_last_h = CudaBuf::alloc_zero(hc_bytes)?;
-        let h_mtp_batch = CudaBuf::alloc_zero(16 * hc_bytes)?;
+        let max_b = eng.max_batch;
+        let h_mtp_batch = CudaBuf::alloc_zero(max_b * hc_bytes)?;
 
         if start_pos > 0 {
             unsafe {
@@ -435,7 +436,7 @@ impl MtpHead {
         let mut next_tok = 0i32;
 
         while pos < len {
-            let chunk_end = (pos + 16).min(len);
+            let chunk_end = (pos + max_b).min(len);
             let chunk_len = chunk_end - pos;
             let is_last = chunk_end == len;
 

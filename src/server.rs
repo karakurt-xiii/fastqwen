@@ -22,9 +22,91 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[cfg(windows)]
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn SendARP(dest_ip: u32, src_ip: u32, mac_addr: *mut u8, phy_addr_len: *mut u32) -> u32;
+}
+
+fn load_allowed_macs() -> Vec<String> {
+    let Ok(raw) = fs::read_to_string("fq_allowed_devices.json") else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    v["allowed_macs"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_lowercase().replace(':', "-"))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn resolve_lan_mac(v4: std::net::Ipv4Addr) -> Option<String> {
+    let dest_ip = u32::from_ne_bytes(v4.octets());
+    let mut mac = [0u8; 8];
+    let mut len: u32 = 6;
+    let rc = unsafe { SendARP(dest_ip, 0, mac.as_mut_ptr(), &mut len) };
+    if rc == 0 && len == 6 {
+        Some(format!(
+            "{:02x}-{:02x}-{:02x}-{:02x}-{:02x}-{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_lan_mac(_v4: std::net::Ipv4Addr) -> Option<String> {
+    None
+}
+
+fn is_private_lan_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 10 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && (16..=31).contains(&o[1]))
+}
+
+fn check_client_allowed(stream: &TcpStream, allowed_macs: &[String], local_lan_ip: Option<&str>) -> (bool, String) {
+    let Ok(peer) = stream.peer_addr() else {
+        return (false, "unknown peer".to_string());
+    };
+    let ip = peer.ip();
+    if ip.is_loopback() {
+        return (true, "localhost".to_string());
+    }
+    if let Some(self_ip) = local_lan_ip {
+        if ip.to_string() == self_ip {
+            return (true, format!("self-lan {}", self_ip));
+        }
+    }
+    if let IpAddr::V4(v4) = ip {
+        if !is_private_lan_v4(v4) {
+            return (false, format!("non-LAN IP {}", v4));
+        }
+        if allowed_macs.is_empty() {
+            return (false, format!("no allowed_macs configured (IP {})", v4));
+        }
+        if let Some(mac) = resolve_lan_mac(v4) {
+            if allowed_macs.iter().any(|m| m == &mac) {
+                return (true, format!("LAN {} [{}]", v4, mac));
+            }
+            return (false, format!("blocked LAN {} [MAC {}]", v4, mac));
+        }
+        return (false, format!("unresolved MAC for {}", v4));
+    }
+    (false, format!("blocked IP {}", ip))
+}
 
 // ============================================================================
 // Request / Response DTOs
@@ -893,10 +975,24 @@ fn handle_client(
     store: &ChatStore,
     wiki: &WikiStore,
     translator: &TranslatorClient,
+    allowed_macs: &[String],
+    local_lan_ip: Option<&str>,
     web_dist: &Path,
     default_thinking: bool,
     draft_k: usize,
 ) -> Result<()> {
+    let (allowed, reason) = check_client_allowed(&stream, allowed_macs, local_lan_ip);
+    if !allowed {
+        eprintln!("[ACL] Denied access: {}", reason);
+        let body = "{\"error\":\"403 Forbidden: Access restricted to authorized devices only.\"}";
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return Ok(());
+    }
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
     reader.read_line(&mut req_line)?;
@@ -1383,30 +1479,22 @@ fn handle_client(
             let wiki_block = wiki.build_wiki_system_block(&req.content, 3);
             let use_translate = translate_mode && translator.is_available();
             let prompt_session = if use_translate {
-                let _ = send_sse_event(
-                    &mut stream,
-                    "translate_status",
-                    r#"{"stage":"ru_to_en"}"#,
-                );
+                // Qwen 4 reads Russian natively; skip the ~6s RU->EN VRAM swap before prefill!
+                // Only swap VRAM once after generation to translate Qwen 4's clean English response into Russian.
                 let mut ps = session.clone();
-                if eng.suspend_expert_cache_vram().is_ok() {
-                    if let Ok(en_q) = translator.translate_ru_to_en(&req.content) {
-                        if let Some(last_u) = ps.messages.last_mut() {
-                            last_u.content = en_q;
-                        }
-                    }
-                    translator.stop();
-                    let _ = eng.resume_expert_cache_vram();
-                }
                 for m in &mut ps.messages {
                     if m.role == "assistant" && !m.original_en.is_empty() {
                         m.content = m.original_en.clone();
+                    } else if m.role == "user" {
+                        m.content.push_str("\n\n[Respond strictly in natural, idiomatic English.]");
                     }
                 }
                 if !ps.system_prompt.is_empty() {
                     ps.system_prompt.push('\n');
                 }
-                ps.system_prompt.push_str("Respond in clear, natural, idiomatic English.");
+                ps.system_prompt.push_str(
+                    "Always think and respond strictly in clear, natural, idiomatic English, even when the user writes in Russian.",
+                );
                 ps
             } else {
                 session.clone()
@@ -1540,7 +1628,11 @@ fn handle_client(
                 let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
                     let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
                     let res = if eng.suspend_expert_cache_vram().is_ok() {
-                        let r = translator.translate_en_to_ru_stream(&full_content, |ru_so_far| {
+                        let mut free_b = 0usize;
+                        let mut total_b = 0usize;
+                        unsafe { fg_cuda_mem_info(&mut free_b, &mut total_b) };
+                        let free_mb = free_b / (1024 * 1024);
+                        let r = translator.translate_en_to_ru_stream(&full_content, free_mb, |ru_so_far| {
                             let _ = send_sse_event(
                                 &mut stream,
                                 "translate_chunk",
@@ -1618,11 +1710,9 @@ fn handle_client(
                 }
 
                 let t_pf = Instant::now();
-                let save_prefix_at = if web_mode != WebMode::Off {
-                    Some(prompt_slice.len())
-                } else {
-                    None
-                };
+                // Always save recurrent + MTP snapshot at end of prompt (including <think>!) so Turn N+1
+                // restores the entire conversation prefix in ~10 ms even with thinking & Web ON!
+                let save_prefix_at = Some(prompt_slice.len());
                 let (next_tok, newly_prefilled) = eng.prefill_cached_with_prefix_save(
                     prompt_slice,
                     mtp_head.as_deref_mut(),
@@ -1875,7 +1965,11 @@ fn handle_client(
             let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
                 let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
                 let res = if eng.suspend_expert_cache_vram().is_ok() {
-                    let r = translator.translate_en_to_ru_stream(&full_content, |ru_so_far| {
+                    let mut free_b = 0usize;
+                    let mut total_b = 0usize;
+                    unsafe { fg_cuda_mem_info(&mut free_b, &mut total_b) };
+                    let free_mb = free_b / (1024 * 1024);
+                    let r = translator.translate_en_to_ru_stream(&full_content, free_mb, |ru_so_far| {
                         let _ = send_sse_event(
                             &mut stream,
                             "translate_chunk",
@@ -2356,6 +2450,7 @@ pub fn run_http_server(
     let store = ChatStore::open("fq_chats")?;
     let wiki = WikiStore::open("fq_wiki")?;
     let translator = TranslatorClient::new(".");
+    let allowed_macs = load_allowed_macs();
     let web_dist = PathBuf::from("web").join("dist");
     let bind_addr = format!("0.0.0.0:{}", port);
     let listener = TcpListener::bind(&bind_addr)?;
@@ -2365,6 +2460,7 @@ pub fn run_http_server(
     if let Some(ref ip) = lan_ip {
         println!("  Phone / LAN (same Wi-Fi)        -> http://{}:{}/", ip, port);
     }
+    println!("  Access Control (MAC Allowlist)  -> localhost + {:?}", allowed_macs);
     println!("  OpenAI API endpoint             -> http://127.0.0.1:{}/v1/chat/completions", port);
     println!(
         "  Thinking default: {} | Max Context: {} tok | Native MTP: {} (K={})",
@@ -2385,6 +2481,8 @@ pub fn run_http_server(
                     &store,
                     &wiki,
                     &translator,
+                    &allowed_macs,
+                    lan_ip.as_deref(),
                     &web_dist,
                     default_thinking,
                     draft_k,

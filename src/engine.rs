@@ -577,7 +577,7 @@ impl Qwen4Engine {
         let kv_elems = max_ctx * n_head_kv * head_dim;
         let kv_scale_bytes = max_ctx * n_head_kv * (head_dim / 32) * 2;
         let kv_buf_bytes = kv_elems + kv_scale_bytes;
-        let idx_raw_bytes = 16 * 128 * 2;
+        let idx_raw_bytes = 64 * 128 * 2;
         let idx_pool_bytes = ((max_ctx + 3) / 4) * 128 * 2;
 
         let mut layers = Vec::with_capacity(n_layer);
@@ -736,7 +736,7 @@ impl Qwen4Engine {
         let d_shexp_mid = CudaBuf::alloc(max_batch * n_ff_shexp * 4)?;
         let d_shexp_out = CudaBuf::alloc(max_batch * n_embd * 4)?;
         let d_shexp_g = CudaBuf::alloc(max_batch * 4)?;
-        let d_logits = CudaBuf::alloc(max_batch * n_vocab * 4)?;
+        let d_logits = CudaBuf::alloc(8 * n_vocab * 4)?;
         let d_slot_table = CudaBuf::alloc_zero(n_layer * N_EXPERTS * 4)?;
         let d_aux_hidden = CudaBuf::alloc_zero(5 * max_batch * n_embd * 4)?;
 
@@ -748,7 +748,7 @@ impl Qwen4Engine {
         let h_exp_weights = PinnedBuf::alloc(max_batch * 8 * 4)?;
         let h_hot_slots = PinnedBuf::alloc(max_batch * 8 * 4)?;
         let h_moe_cold = PinnedBuf::alloc(max_batch * n_embd * 4)?;
-        let h_logits = PinnedBuf::alloc(max_batch * n_vocab * 4)?;
+        let h_logits = PinnedBuf::alloc(8 * n_vocab * 4)?;
         let mut h_slot_table = PinnedBuf::alloc(n_layer * N_EXPERTS * 4)?;
         for s in h_slot_table.as_i32_mut(n_layer * N_EXPERTS) {
             *s = -1;
@@ -948,7 +948,7 @@ impl Qwen4Engine {
                     None => {
                         let mut p = resume_pos;
                         while p < k {
-                            let chunk_end = (p + 16).min(k);
+                            let chunk_end = (p + self.max_batch).min(k);
                             self.forward(&prompt_ids[p..chunk_end], p, false)?;
                             p = chunk_end;
                         }
@@ -969,7 +969,7 @@ impl Qwen4Engine {
                 let mut p = resume_pos;
                 let mut nt = 0i32;
                 while p < prompt_ids.len() {
-                    let chunk_end = (p + 16).min(prompt_ids.len());
+                    let chunk_end = (p + self.max_batch).min(prompt_ids.len());
                     let is_last = chunk_end == prompt_ids.len();
                     let logits = self.forward(&prompt_ids[p..chunk_end], p, is_last)?;
                     if is_last {

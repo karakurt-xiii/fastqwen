@@ -162,8 +162,9 @@ impl TranslatorClient {
         head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
     }
 
-    /// Start GPU-accelerated llama-server (with PLE/token_embd in RAM so active 4B layers fit in ~2.6 GB VRAM).
-    pub fn ensure_running(&self) -> Result<()> {
+    /// Start GPU-accelerated llama-server dynamically tuned to `free_vram_mb` so it maximizes
+    /// GPU layers without triggering Windows WDDM VRAM swapping.
+    pub fn ensure_running(&self, free_vram_mb: usize) -> Result<()> {
         if self.health_ok() {
             return Ok(());
         }
@@ -191,11 +192,25 @@ impl TranslatorClient {
         }
 
         if guard.is_none() {
+            // Compute maximum safe GPU layers from actual free VRAM (keeping 550 MiB WDDM headroom).
+            // For Index-Translate-9B Q4_K_M (5.78 GB): ~720 MiB base (output + q8_0 KV + scratch) + ~128 MiB/layer.
+            let model_gb = std::fs::metadata(&model).map(|m| m.len() as f64 / 1e9).unwrap_or(5.78);
+            let scale = (model_gb / 5.78).clamp(0.55, 1.25);
+            let base_mb = (720.0 * scale.sqrt()) as usize;
+            let per_layer_mb = (128.0 * scale).max(60.0);
+            let budget_mb = free_vram_mb.saturating_sub(350);
+            let ngl = if free_vram_mb == 0 {
+                26
+            } else {
+                (((budget_mb.saturating_sub(base_mb)) as f64 / per_layer_mb) as usize).clamp(16, 36)
+            };
             eprintln!(
-                "[translator] Starting GPU llama-server on {}:{} with {}",
+                "[translator] Starting GPU llama-server on {}:{} with {} (free VRAM: {} MiB -> -ngl {})",
                 TRANSLATOR_HOST,
                 TRANSLATOR_PORT,
-                model.file_name().unwrap_or_default().to_string_lossy()
+                model.file_name().unwrap_or_default().to_string_lossy(),
+                free_vram_mb,
+                ngl
             );
             let mut cmd = Command::new(&exe);
             cmd.args([
@@ -206,13 +221,23 @@ impl TranslatorClient {
                 "--port",
                 &TRANSLATOR_PORT.to_string(),
                 "-ngl",
-                "22",
+                &ngl.to_string(),
                 "-ot",
                 "token_embd=CPU",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-c",
+                "2048",
+                "-b",
+                "512",
+                "-ub",
+                "512",
+                "-np",
+                "1",
                 "--threads",
                 "6",
-                "--ctx-size",
-                "4096",
                 "--flash-attn",
                 "on",
                 "--log-disable",
@@ -260,11 +285,11 @@ impl TranslatorClient {
         std::thread::sleep(Duration::from_millis(60));
     }
 
-    fn call_translate_stream<F>(&self, prompt: &str, mut on_token: F) -> Result<String>
+    fn call_translate_stream<F>(&self, prompt: &str, free_vram_mb: usize, mut on_token: F) -> Result<String>
     where
         F: FnMut(&str),
     {
-        self.ensure_running()?;
+        self.ensure_running(free_vram_mb)?;
         let addr = format!("{TRANSLATOR_HOST}:{TRANSLATOR_PORT}");
         let body_str = json!({
             "model": "translator",
@@ -332,6 +357,7 @@ impl TranslatorClient {
         Ok(res)
     }
 
+    #[allow(dead_code)]
     pub fn translate_ru_to_en(&self, text: &str) -> Result<String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -342,13 +368,13 @@ impl TranslatorClient {
             "Translate the following Russian text into natural, idiomatic English. Preserve all markdown formatting and keep every [[FQ_CODE_N]] placeholder completely unchanged. Output ONLY the English translation with no commentary.\n\n{}",
             protected
         );
-        let translated = self.call_translate_stream(&prompt, |_| {})?;
+        let translated = self.call_translate_stream(&prompt, 0, |_| {})?;
         Ok(restore_code_and_math(&translated, &blocks))
     }
 
     /// Translate English response into literary Russian using sliding-window chunks (~450 tokens)
     /// with live token-by-token streaming so Index-Translate-9B never skips long text and preserves context.
-    pub fn translate_en_to_ru_stream<F>(&self, text: &str, mut on_progress: F) -> Result<String>
+    pub fn translate_en_to_ru_stream<F>(&self, text: &str, free_vram_mb: usize, mut on_progress: F) -> Result<String>
     where
         F: FnMut(&str),
     {
@@ -404,7 +430,7 @@ impl TranslatorClient {
                 format!("{}\n\n", done_parts.join("\n\n"))
             };
             let mut last_emit = Instant::now();
-            let translated = self.call_translate_stream(&prompt, |so_far| {
+            let translated = self.call_translate_stream(&prompt, free_vram_mb, |so_far| {
                 if last_emit.elapsed() >= Duration::from_millis(80) {
                     let combined = format!("{}{}", prefix, restore_code_and_math(so_far, &blocks));
                     on_progress(&combined);
