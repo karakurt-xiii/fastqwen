@@ -101,7 +101,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
                       onDeleteChat(chat.id);
                     }}
                     title="Удалить чат"
-                    className="opacity-75 md:opacity-0 md:group-hover:opacity-100 p-1 text-[#78746C] hover:text-[#E04F26] transition-opacity cursor-pointer shrink-0"
+                    className="opacity-90 md:opacity-0 md:group-hover:opacity-100 p-2 -mr-1 text-[#78746C] hover:text-[#E04F26] active:text-[#E04F26] transition-opacity cursor-pointer shrink-0"
                   >
                     <TrashIcon size={12} />
                   </button>

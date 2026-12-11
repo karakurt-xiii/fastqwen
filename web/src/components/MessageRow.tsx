@@ -83,7 +83,7 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
               type="button"
               onClick={() => onDeleteMessage(msg.id)}
               title="Удалить сообщение из контекста"
-              className="mt-1 opacity-75 md:opacity-0 md:group-hover:opacity-100 inline-flex items-center gap-1 text-[11px] text-[#66635C] hover:text-[#E04F26] transition-all cursor-pointer select-none"
+              className="mt-1 opacity-85 md:opacity-0 md:group-hover:opacity-100 inline-flex items-center gap-1 py-1 px-1.5 text-[11px] text-[#66635C] hover:text-[#E04F26] active:text-[#E04F26] transition-all cursor-pointer select-none"
             >
               <TrashIcon size={11} />
               <span>Удалить</span>
@@ -154,7 +154,7 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
               type="button"
               onClick={() => onDeleteMessage(msg.id)}
               title="Удалить ответ ИИ из контекста"
-              className="inline-flex items-center gap-1 hover:text-[#E04F26] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 py-1 px-1.5 hover:text-[#E04F26] active:text-[#E04F26] transition-colors cursor-pointer"
             >
               <TrashIcon size={11.5} />
               <span>Удалить</span>

@@ -28,16 +28,24 @@ use crate::world::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 #[link(name = "iphlpapi")]
 extern "system" {
     fn SendARP(dest_ip: u32, src_ip: u32, mac_addr: *mut u8, phy_addr_len: *mut u32) -> u32;
+}
+
+static ARP_CACHE: OnceLock<Mutex<HashMap<Ipv4Addr, (String, Instant)>>> = OnceLock::new();
+
+fn arp_cache() -> &'static Mutex<HashMap<Ipv4Addr, (String, Instant)>> {
+    ARP_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn load_allowed_macs() -> Vec<String> {
@@ -60,27 +68,73 @@ fn load_allowed_macs() -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn resolve_lan_mac(v4: std::net::Ipv4Addr) -> Option<String> {
-    let dest_ip = u32::from_ne_bytes(v4.octets());
-    let mut mac = [0u8; 8];
-    let mut len: u32 = 6;
-    let rc = unsafe { SendARP(dest_ip, 0, mac.as_mut_ptr(), &mut len) };
-    if rc == 0 && len == 6 {
-        Some(format!(
-            "{:02x}-{:02x}-{:02x}-{:02x}-{:02x}-{:02x}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-        ))
-    } else {
-        None
+fn resolve_lan_mac(v4: Ipv4Addr, local_lan_ip: Option<&str>) -> Option<String> {
+    // 1. Fast path: 15-minute in-memory cache (avoids Wi-Fi powersave ARP flakes on phone!)
+    if let Ok(guard) = arp_cache().lock() {
+        if let Some((mac, ts)) = guard.get(&v4) {
+            if ts.elapsed() < Duration::from_secs(900) {
+                return Some(mac.clone());
+            }
+        }
     }
-}
 
-#[cfg(not(windows))]
-fn resolve_lan_mac(_v4: std::net::Ipv4Addr) -> Option<String> {
+    let dest_ip = u32::from_ne_bytes(v4.octets());
+    let src_candidates: [u32; 2] = [
+        local_lan_ip
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .map(|ip| u32::from_ne_bytes(ip.octets()))
+            .unwrap_or(0),
+        0,
+    ];
+
+    for src_ip in src_candidates {
+        let mut mac = [0u8; 8];
+        let mut len: u32 = 6;
+        let rc = unsafe { SendARP(dest_ip, src_ip, mac.as_mut_ptr(), &mut len) };
+        if rc == 0 && len == 6 {
+            let formatted = format!(
+                "{:02x}-{:02x}-{:02x}-{:02x}-{:02x}-{:02x}",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            );
+            if let Ok(mut guard) = arp_cache().lock() {
+                guard.insert(v4, (formatted.clone(), Instant::now()));
+            }
+            return Some(formatted);
+        }
+    }
+
+    // 2. Fallback: read OS ARP table via `arp -a <ip>` (handles sleeping Wi-Fi clients)
+    let ip_s = v4.to_string();
+    if let Ok(out) = std::process::Command::new("arp").args(["-a", &ip_s]).output() {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines() {
+            if line.contains(&ip_s) {
+                for tok in line.split_whitespace() {
+                    let norm = tok.trim().to_lowercase().replace(':', "-");
+                    if norm.len() == 17
+                        && norm.as_bytes().iter().enumerate().all(|(i, b)| {
+                            if i % 3 == 2 { *b == b'-' } else { b.is_ascii_hexdigit() }
+                        })
+                    {
+                        if let Ok(mut guard) = arp_cache().lock() {
+                            guard.insert(v4, (norm.clone(), Instant::now()));
+                        }
+                        return Some(norm);
+                    }
+                }
+            }
+        }
+    }
+
     None
 }
 
-fn is_private_lan_v4(v4: std::net::Ipv4Addr) -> bool {
+#[cfg(not(windows))]
+fn resolve_lan_mac(_v4: Ipv4Addr, _local_lan_ip: Option<&str>) -> Option<String> {
+    None
+}
+
+fn is_private_lan_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
     o[0] == 10 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && (16..=31).contains(&o[1]))
 }
@@ -105,7 +159,7 @@ fn check_client_allowed(stream: &TcpStream, allowed_macs: &[String], local_lan_i
         if allowed_macs.is_empty() {
             return (false, format!("no allowed_macs configured (IP {})", v4));
         }
-        if let Some(mac) = resolve_lan_mac(v4) {
+        if let Some(mac) = resolve_lan_mac(v4, local_lan_ip) {
             if allowed_macs.iter().any(|m| m == &mac) {
                 return (true, format!("LAN {} [{}]", v4, mac));
             }
@@ -477,6 +531,8 @@ fn build_qwen4_chat_prompt_with_sys_prefix(
     } else if effort == "rp" {
         let turn_idx = messages.iter().filter(|m| m.role == "user").count();
         s.push_str(&build_rp_think_seed(turn_idx));
+    } else {
+        s.push('\n');
     }
     (s, sys_prefix)
 }
@@ -1988,9 +2044,14 @@ fn handle_client(
                 }
 
                 let t_pf = Instant::now();
-                // Always save recurrent + MTP snapshot at end of prompt (including <think>!) so Turn N+1
-                // restores the entire conversation prefix in ~10 ms even with thinking & Web ON!
-                let save_prefix_at = Some(prompt_slice.len());
+                // Align snapshot to a 4-token QSA indexer block boundary (and keep >=4 tail tokens fresh)
+                // so Turn N+1 never reads corrupted partial-block keys from idx_k_raw_cache!
+                let aligned_save = (prompt_slice.len().saturating_sub(4) / 4) * 4;
+                let save_prefix_at = if aligned_save >= 16 {
+                    Some(aligned_save)
+                } else {
+                    None
+                };
                 let (next_tok, newly_prefilled) = eng.prefill_cached_with_prefix_save(
                     prompt_slice,
                     mtp_head.as_deref_mut(),
