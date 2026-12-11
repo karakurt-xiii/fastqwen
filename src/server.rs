@@ -31,143 +31,37 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-#[link(name = "iphlpapi")]
-extern "system" {
-    fn SendARP(dest_ip: u32, src_ip: u32, mac_addr: *mut u8, phy_addr_len: *mut u32) -> u32;
-}
+static SEEN_CLIENTS: OnceLock<Mutex<HashMap<(IpAddr, String), Instant>>> = OnceLock::new();
 
-static ARP_CACHE: OnceLock<Mutex<HashMap<Ipv4Addr, (String, Instant)>>> = OnceLock::new();
-
-fn arp_cache() -> &'static Mutex<HashMap<Ipv4Addr, (String, Instant)>> {
-    ARP_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn load_allowed_macs() -> Vec<String> {
-    let Ok(raw) = fs::read_to_string("fq_allowed_devices.json") else {
-        return Vec::new();
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
-    };
-    v["allowed_macs"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str())
-                .map(|s| s.trim().to_lowercase().replace(':', "-"))
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[cfg(windows)]
-fn resolve_lan_mac(v4: Ipv4Addr, local_lan_ip: Option<&str>) -> Option<String> {
-    // 1. Fast path: 15-minute in-memory cache (avoids Wi-Fi powersave ARP flakes on phone!)
-    if let Ok(guard) = arp_cache().lock() {
-        if let Some((mac, ts)) = guard.get(&v4) {
-            if ts.elapsed() < Duration::from_secs(900) {
-                return Some(mac.clone());
-            }
-        }
-    }
-
-    let dest_ip = u32::from_ne_bytes(v4.octets());
-    let src_candidates: [u32; 2] = [
-        local_lan_ip
-            .and_then(|s| s.parse::<Ipv4Addr>().ok())
-            .map(|ip| u32::from_ne_bytes(ip.octets()))
-            .unwrap_or(0),
-        0,
-    ];
-
-    for src_ip in src_candidates {
-        let mut mac = [0u8; 8];
-        let mut len: u32 = 6;
-        let rc = unsafe { SendARP(dest_ip, src_ip, mac.as_mut_ptr(), &mut len) };
-        if rc == 0 && len == 6 {
-            let formatted = format!(
-                "{:02x}-{:02x}-{:02x}-{:02x}-{:02x}-{:02x}",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-            );
-            if let Ok(mut guard) = arp_cache().lock() {
-                guard.insert(v4, (formatted.clone(), Instant::now()));
-            }
-            return Some(formatted);
-        }
-    }
-
-    // 2. Fallback: read OS ARP table via `arp -a <ip>` (handles sleeping Wi-Fi clients)
-    let ip_s = v4.to_string();
-    if let Ok(out) = std::process::Command::new("arp").args(["-a", &ip_s]).output() {
-        let txt = String::from_utf8_lossy(&out.stdout);
-        for line in txt.lines() {
-            if line.contains(&ip_s) {
-                for tok in line.split_whitespace() {
-                    let norm = tok.trim().to_lowercase().replace(':', "-");
-                    if norm.len() == 17
-                        && norm.as_bytes().iter().enumerate().all(|(i, b)| {
-                            if i % 3 == 2 { *b == b'-' } else { b.is_ascii_hexdigit() }
-                        })
-                    {
-                        if let Ok(mut guard) = arp_cache().lock() {
-                            guard.insert(v4, (norm.clone(), Instant::now()));
-                        }
-                        return Some(norm);
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
-#[cfg(not(windows))]
-fn resolve_lan_mac(_v4: Ipv4Addr, _local_lan_ip: Option<&str>) -> Option<String> {
-    None
-}
-
-fn is_private_lan_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    o[0] == 10 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && (16..=31).contains(&o[1]))
-}
-
-fn check_client_allowed(stream: &TcpStream, allowed_macs: &[String], local_lan_ip: Option<&str>) -> (bool, String) {
-    let Ok(peer) = stream.peer_addr() else {
-        return (false, "unknown peer".to_string());
-    };
+fn log_client_device(stream: &TcpStream, user_agent: &str) {
+    let Ok(peer) = stream.peer_addr() else { return; };
     let ip = peer.ip();
-    if ip.is_loopback() {
-        return (true, "localhost".to_string());
-    }
-    if let Some(self_ip) = local_lan_ip {
-        if ip.to_string() == self_ip {
-            return (true, format!("self-lan {}", self_ip));
-        }
-    }
-    if let IpAddr::V4(v4) = ip {
-        if !is_private_lan_v4(v4) {
-            return (false, format!("non-LAN IP {}", v4));
-        }
-        if allowed_macs.is_empty() {
-            return (false, format!("no allowed_macs configured (IP {})", v4));
-        }
-        if let Some(mac) = resolve_lan_mac(v4, local_lan_ip) {
-            if allowed_macs.iter().any(|m| m == &mac) {
-                return (true, format!("LAN {} [{}]", v4, mac));
+    let ua = if user_agent.trim().is_empty() {
+        "unknown"
+    } else {
+        user_agent.trim()
+    };
+    let key = (ip, ua.to_string());
+    let cache = SEEN_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let should_log = if let Ok(mut map) = cache.lock() {
+        match map.get(&key) {
+            Some(last) if last.elapsed() < Duration::from_secs(300) => false,
+            _ => {
+                map.insert(key, Instant::now());
+                true
             }
-            return (false, format!("blocked LAN {} [MAC {}]", v4, mac));
         }
-        return (false, format!("unresolved MAC for {}", v4));
+    } else {
+        true
+    };
+    if should_log {
+        println!("[CLIENT] {} | {}", ip, ua);
     }
-    (false, format!("blocked IP {}", ip))
 }
 
 // ============================================================================
@@ -1058,24 +952,10 @@ fn handle_client(
     wiki: &WikiStore,
     worlds: &WorldStore,
     translator: &TranslatorClient,
-    allowed_macs: &[String],
-    local_lan_ip: Option<&str>,
     web_dist: &Path,
     default_thinking: bool,
     draft_k: usize,
 ) -> Result<()> {
-    let (allowed, reason) = check_client_allowed(&stream, allowed_macs, local_lan_ip);
-    if !allowed {
-        eprintln!("[ACL] Denied access: {}", reason);
-        let body = "{\"error\":\"403 Forbidden: Access restricted to authorized devices only.\"}";
-        let resp = format!(
-            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(resp.as_bytes());
-        return Ok(());
-    }
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
     reader.read_line(&mut req_line)?;
@@ -1088,6 +968,7 @@ fn handle_client(
     let path = full_path.split('?').next().unwrap_or(full_path);
 
     let mut content_len = 0usize;
+    let mut user_agent = String::new();
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -1097,9 +978,12 @@ fn handle_client(
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("user-agent") {
+                user_agent = v.trim().to_string();
             }
         }
     }
+    log_client_device(&stream, &user_agent);
 
     if method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\r\n";
@@ -2790,7 +2674,6 @@ pub fn run_http_server(
     let wiki = WikiStore::open("fq_wiki")?;
     let worlds = WorldStore::open("fq_worlds")?;
     let translator = TranslatorClient::new(".");
-    let allowed_macs = load_allowed_macs();
     let web_dist = PathBuf::from("web").join("dist");
     let bind_addr = format!("0.0.0.0:{}", port);
     let listener = TcpListener::bind(&bind_addr)?;
@@ -2800,7 +2683,6 @@ pub fn run_http_server(
     if let Some(ref ip) = lan_ip {
         println!("  Phone / LAN (same Wi-Fi)        -> http://{}:{}/", ip, port);
     }
-    println!("  Access Control (MAC Allowlist)  -> localhost + {:?}", allowed_macs);
     println!("  OpenAI API endpoint             -> http://127.0.0.1:{}/v1/chat/completions", port);
     println!(
         "  Thinking default: {} | Max Context: {} tok | Native MTP: {} (K={})",
@@ -2822,8 +2704,6 @@ pub fn run_http_server(
                     &wiki,
                     &worlds,
                     &translator,
-                    &allowed_macs,
-                    lan_ip.as_deref(),
                     &web_dist,
                     default_thinking,
                     draft_k,
