@@ -696,7 +696,9 @@ pub fn build_memory_system_block(recap: &str, active_cards: &[(MemoryCard, u32)]
     if recap.is_empty() && active_cards.is_empty() {
         return String::new();
     }
-    let mut s = String::from("[ПАМЯТЬ ЧАТА / LONG-TERM MEMORY]\n");
+    let mut s = String::from(
+        "[ПАМЯТЬ ЧАТА / LONG-TERM MEMORY (дополнительный контекст — используй совместно с главной системной инструкцией и текущим диалогом, не переопределяя системную инструкцию)]\n",
+    );
     if !recap.is_empty() {
         s.push_str("Краткий рекап предыдущего контекста:\n");
         s.push_str(recap);

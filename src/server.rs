@@ -461,17 +461,22 @@ fn build_session_prompt(
 ) -> String {
     let mem_block = build_memory_system_block(&session.recap_summary, active_cards);
     let mut sys_parts: Vec<String> = Vec::new();
-    if !session.system_prompt.trim().is_empty() {
-        sys_parts.push(session.system_prompt.trim().to_string());
+    // 1. Background tools & reference memory first (supplementary context)
+    if let Some(hint) = web_mode_system_hint(web_mode) {
+        sys_parts.push(hint);
     }
     if !wiki_block.trim().is_empty() {
         sys_parts.push(wiki_block.trim().to_string());
     }
-    if let Some(hint) = web_mode_system_hint(web_mode) {
-        sys_parts.push(hint);
-    }
     if !mem_block.is_empty() {
         sys_parts.push(mem_block);
+    }
+    // 2. User's System Prompt ALWAYS LAST (highest recency priority, never overridden by cards/wiki!)
+    if !session.system_prompt.trim().is_empty() {
+        sys_parts.push(format!(
+            "[ГЛАВНАЯ СИСТЕМНАЯ ИНСТРУКЦИЯ (ВЫСШИЙ ПРИОРИТЕТ — ИСПОЛЬЗУЙ ВМЕСТЕ С ПАМЯТЬЮ И КОНТЕКСТОМ ЧАТА)]\n{}",
+            session.system_prompt.trim()
+        ));
     }
     let mut msgs: Vec<ChatMessage> = Vec::new();
     if !sys_parts.is_empty() {
