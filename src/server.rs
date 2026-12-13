@@ -1842,7 +1842,7 @@ fn handle_client(
             );
 
             let web_mode = WebMode::parse(req.web_mode.as_deref());
-            let is_rp_or_world = effort == "rp" || session.world_id.is_some();
+            let is_rp_or_world = effort == "rp";
             if is_rp_or_world && session.world_id.is_none() {
                 let wid = format!("world-{}", session.id);
                 session.world_id = Some(wid);
@@ -1928,6 +1928,18 @@ fn handle_client(
                     if let Some(last_u) = prompt_session.messages.last_mut() {
                         last_u.content.push_str(&blk);
                     }
+                }
+            }
+            // In long/old chats (>= 4 active msgs), reinforce the user's active system prompt right
+            // before generation (in-memory only, never saved) so old conversation turns never drown it out.
+            let active_msg_count = prompt_session.messages.iter().filter(|m| !m.archived).count();
+            if active_msg_count >= 4 && !session.system_prompt.trim().is_empty() {
+                let sp_brief: String = session.system_prompt.trim().chars().take(800).collect();
+                if let Some(last_u) = prompt_session.messages.last_mut() {
+                    last_u.content.push_str(&format!(
+                        "\n\n[СИСТЕМНАЯ ИНСТРУКЦИЯ (строго соблюдать, высший приоритет): {}]",
+                        sp_brief
+                    ));
                 }
             }
             let mut cur_prompt_str = build_session_prompt(&prompt_session, &retrieved, &wiki_block, effort, web_mode);
@@ -2114,8 +2126,23 @@ fn handle_client(
 
             for round in 0..6 {
                 let prompt_ids = tok.encode(&cur_prompt_str, false);
-                let prompt_len = prompt_ids.len().min(max_ctx.saturating_sub(64));
-                let prompt_slice = &prompt_ids[prompt_ids.len().saturating_sub(prompt_len)..];
+                let limit = max_ctx.saturating_sub(64);
+                // Preserve <|im_start|>system ... <|im_end|>\n when trimming long chats so system prompt & wiki are NEVER sliced off!
+                let prompt_vec: Vec<i32> = if prompt_ids.len() > limit {
+                    let sys_end = cur_prompt_str
+                        .find("<|im_end|>\n")
+                        .map(|i| tok.encode(&cur_prompt_str[..i + "<|im_end|>\n".len()], false).len())
+                        .unwrap_or(0)
+                        .min(limit / 2);
+                    let tail_budget = limit.saturating_sub(sys_end);
+                    let mut v = Vec::with_capacity(limit);
+                    v.extend_from_slice(&prompt_ids[..sys_end]);
+                    v.extend_from_slice(&prompt_ids[prompt_ids.len().saturating_sub(tail_budget)..]);
+                    v
+                } else {
+                    prompt_ids
+                };
+                let prompt_slice = &prompt_vec[..];
                 let max_gen = req.max_tokens.min(max_ctx.saturating_sub(prompt_slice.len() + 2));
                 if max_gen < 16 {
                     break;
