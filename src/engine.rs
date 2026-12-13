@@ -152,6 +152,96 @@ pub struct RecurrentSnapshot {
     pub gdn_ssm_states: Vec<Vec<u8>>,
 }
 
+pub struct LmHeadLoraR1 {
+    pub d_lora_a: CudaBuf,      // [n_embd] F32
+    pub d_lora_b: CudaBuf,      // [n_vocab] F32
+    pub d_dot_scratch: CudaBuf, // [8] F32
+    pub scale: f32,
+}
+
+fn fp16_to_f32_cpu(h: u16) -> f32 {
+    let s = ((h >> 15) & 1) as u32;
+    let e = ((h >> 10) & 0x1F) as u32;
+    let m = (h & 0x3FF) as u32;
+    let bits = if e == 0 {
+        if m == 0 {
+            s << 31
+        } else {
+            let mut mm = m;
+            let mut ee = 127 - 14;
+            while (mm & 0x400) == 0 {
+                mm <<= 1;
+                ee -= 1;
+            }
+            (s << 31) | ((ee as u32) << 23) | ((mm & 0x3FF) << 13)
+        }
+    } else if e == 31 {
+        (s << 31) | (0xFF << 23) | (m << 13)
+    } else {
+        (s << 31) | ((e + 112) << 23) | (m << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn try_load_adjacent_lm_head_lora(model_path: &str, n_embd: usize, n_vocab: usize) -> Option<LmHeadLoraR1> {
+    let dir = std::path::Path::new(model_path).parent()?;
+    let candidates = [
+        dir.join("qwen4-35b-a3b-ru-fix.gguf"),
+        dir.join("qwen4-35b-a3b-multilingual-fix.gguf"),
+    ];
+    let lora_path = candidates.into_iter().find(|p| p.exists())?;
+    let gguf = GgufFile::open(lora_path.to_str()?).ok()?;
+    let mut file = File::open(&lora_path).ok()?;
+    let a_info = gguf.tensors.get("output.weight.lora_a")?;
+    let b_info = gguf.tensors.get("output.weight.lora_b")?;
+    let a_raw = gguf.read_tensor_bytes(&mut file, "output.weight.lora_a").ok()?;
+    let b_raw = gguf.read_tensor_bytes(&mut file, "output.weight.lora_b").ok()?;
+
+    let decode_vec = |raw: &[u8], qtype: u32, expected: usize| -> Option<Vec<f32>> {
+        if qtype == 1 && raw.len() == expected * 2 {
+            let mut v = Vec::with_capacity(expected);
+            for ch in raw.chunks_exact(2) {
+                v.push(fp16_to_f32_cpu(u16::from_le_bytes([ch[0], ch[1]])));
+            }
+            Some(v)
+        } else if qtype == 0 && raw.len() == expected * 4 {
+            let mut v = Vec::with_capacity(expected);
+            for ch in raw.chunks_exact(4) {
+                v.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+            Some(v)
+        } else {
+            None
+        }
+    };
+
+    let a_f32 = decode_vec(&a_raw, a_info.qtype, n_embd)?;
+    let b_f32 = decode_vec(&b_raw, b_info.qtype, n_vocab)?;
+    let alpha = gguf.get_f32("adapter.lora.alpha").unwrap_or(1.0);
+    let rank = a_info.dims.get(1).copied().unwrap_or(1).max(1) as f32;
+    let scale = alpha / rank;
+
+    let d_lora_a = CudaBuf::alloc(n_embd * 4).ok()?;
+    let d_lora_b = CudaBuf::alloc(n_vocab * 4).ok()?;
+    let d_dot_scratch = CudaBuf::alloc_zero(8 * 4).ok()?;
+    unsafe {
+        fg_cuda_memcpy_h2d(d_lora_a.ptr, a_f32.as_ptr() as *const c_void, n_embd * 4);
+        fg_cuda_memcpy_h2d(d_lora_b.ptr, b_f32.as_ptr() as *const c_void, n_vocab * 4);
+    }
+    println!(
+        "LM-Head LoRA (Rank-1)  : {} (alpha={:.2}, scale={:.2}, 1.0 MB VRAM)",
+        lora_path.file_name().unwrap_or_default().to_string_lossy(),
+        alpha,
+        scale
+    );
+    Some(LmHeadLoraR1 {
+        d_lora_a,
+        d_lora_b,
+        d_dot_scratch,
+        scale,
+    })
+}
+
 pub struct Qwen4Engine {
     pub cfg: Qwen4Config,
     pub stream: *mut c_void,
@@ -165,6 +255,9 @@ pub struct Qwen4Engine {
     pub output_hc_down: GpuWeight,
     pub output_hc_up: GpuWeight,
     pub output_w: GpuWeight,
+    pub lm_head_lora: Option<LmHeadLoraR1>,
+    pub mmproj_path: Option<String>,
+    pub vis_overrides: std::collections::HashMap<usize, Vec<f32>>,
 
     // Read-only NVMe SSD Engram table (0 B writes!)
     pub engram: Option<EngramTable>,
@@ -572,6 +665,30 @@ impl Qwen4Engine {
         let output_hc_down = upload_weight_q80(gguf, &mut file, "output_hc_down.weight")?;
         let output_hc_up = upload_weight_q80(gguf, &mut file, "output_hc_up.weight")?;
         let output_w = upload_weight(gguf, &mut file, "output.weight")?;
+        let lm_head_lora = try_load_adjacent_lm_head_lora(&gguf.path, n_embd, n_vocab);
+        let mmproj_path = std::path::Path::new(&gguf.path)
+            .parent()
+            .and_then(|dir| {
+                let preferred = dir.join("mmproj-Qwen4-35B-A3B-F16.gguf");
+                if preferred.exists() {
+                    return preferred.to_str().map(|s| s.to_string());
+                }
+                std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+                    let p = e.path();
+                    let name = p.file_name()?.to_string_lossy().to_lowercase();
+                    if name.starts_with("mmproj") && name.ends_with(".gguf") {
+                        p.to_str().map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some(ref mp) = mmproj_path {
+            println!(
+                "Vision mmproj (Qwen4-VL): {}",
+                std::path::Path::new(mp).file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
 
         // Q8_0 KV cache bytes per layer (QSA only: 10 layers!)
         let kv_elems = max_ctx * n_head_kv * head_dim;
@@ -810,7 +927,9 @@ impl Qwen4Engine {
 
         Ok(Self {
             cfg, stream, token_embd_ram, token_embd_row_bytes,
-            output_hc_norm, output_hc_down, output_hc_up, output_w,
+            output_hc_norm, output_hc_down, output_hc_up, output_w, lm_head_lora,
+            mmproj_path,
+            vis_overrides: std::collections::HashMap::new(),
             engram, layers, expert_cache, max_batch,
             d_positions, d_tok_emb, d_ple_emb, d_res_hc, d_hc_xn, d_hc_lo_inj, d_hc_lo, d_hc_inject, d_hc_gate, d_cur, d_cur_q81,
             d_ple_key, d_ple_val, d_ple_gated, d_ple_nc,
@@ -1103,7 +1222,15 @@ impl Qwen4Engine {
             let dst = unsafe {
                 std::slice::from_raw_parts_mut((self.h_tok_emb.ptr as *mut f32).add(b * n_embd), n_embd)
             };
-            self.dequant_token_row(tokens[b], dst);
+            if let Some(vis_vec) = self.vis_overrides.get(&(start_pos + b)) {
+                if vis_vec.len() == n_embd {
+                    dst.copy_from_slice(vis_vec);
+                } else {
+                    self.dequant_token_row(tokens[b], dst);
+                }
+            } else {
+                self.dequant_token_row(tokens[b], dst);
+            }
         }
         if self.engram.is_some() {
             for b in 0..batch {
@@ -1342,6 +1469,20 @@ impl Qwen4Engine {
                     self.d_cur.as_f32().add(last_off), self.d_logits.as_f32(),
                     self.output_w.out_dim, self.output_w.in_dim, 1, st,
                 );
+                if let Some(ref lora) = self.lm_head_lora {
+                    fq_cuda_lm_head_lora_r1(
+                        self.d_cur.as_f32().add(last_off),
+                        lora.d_lora_a.as_f32(),
+                        lora.d_lora_b.as_f32(),
+                        lora.d_dot_scratch.as_f32(),
+                        self.d_logits.as_f32(),
+                        self.cfg.n_embd as i32,
+                        self.cfg.n_vocab as i32,
+                        1,
+                        lora.scale,
+                        st,
+                    );
+                }
                 fg_cuda_memcpy_d2h_async(self.h_logits.ptr as *mut c_void, self.d_logits.ptr, self.cfg.n_vocab * 4, st);
                 fg_cuda_stream_sync(st);
             }
@@ -1520,6 +1661,20 @@ impl Qwen4Engine {
                 self.d_cur.as_f32(), self.d_logits.as_f32(),
                 self.output_w.out_dim, self.output_w.in_dim, 1, st,
             );
+            if let Some(ref lora) = self.lm_head_lora {
+                fq_cuda_lm_head_lora_r1(
+                    self.d_cur.as_f32(),
+                    lora.d_lora_a.as_f32(),
+                    lora.d_lora_b.as_f32(),
+                    lora.d_dot_scratch.as_f32(),
+                    self.d_logits.as_f32(),
+                    self.cfg.n_embd as i32,
+                    self.cfg.n_vocab as i32,
+                    1,
+                    lora.scale,
+                    st,
+                );
+            }
             fg_cuda_sample_gumbel(self.d_logits.as_f32(), d_ctrl_ptr, d_out_tok_ptr, self.cfg.n_vocab as i32, st);
 
             self.graph_doorbell = fg_cuda_graph_end_capture(st);
@@ -1835,6 +1990,20 @@ impl Qwen4Engine {
                 self.d_cur.as_f32(), self.d_logits.as_f32(),
                 self.output_w.out_dim, self.output_w.in_dim, b, st,
             );
+            if let Some(ref lora) = self.lm_head_lora {
+                fq_cuda_lm_head_lora_r1(
+                    self.d_cur.as_f32(),
+                    lora.d_lora_a.as_f32(),
+                    lora.d_lora_b.as_f32(),
+                    lora.d_dot_scratch.as_f32(),
+                    self.d_logits.as_f32(),
+                    self.cfg.n_embd as i32,
+                    self.cfg.n_vocab as i32,
+                    b,
+                    lora.scale,
+                    st,
+                );
+            }
 
             // In-Graph per-batch Min-P(0.05) + Temp Gumbel-Max / Argmax sampler (ZERO logits D2H!)
             for bi in 0..batch {

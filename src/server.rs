@@ -538,6 +538,62 @@ pub fn validate_image_magic(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Loads cached `fq_uploads/<img_id>.vis` or encodes `fq_uploads/<img_id>` via `tools/vision_encode.py`
+/// using RTX 4060 FP16 Tensor Cores (suspending hot-expert VRAM cache briefly, ~1.5s total).
+fn load_or_encode_image_vis(eng: &mut Qwen4Engine, img_id: &str) -> Result<Vec<Vec<f32>>> {
+    let img_path = Path::new("fq_uploads").join(img_id);
+    if !img_path.exists() {
+        anyhow::bail!("image file not found: {}", img_id);
+    }
+    let vis_path = Path::new("fq_uploads").join(format!("{}.vis", img_id));
+    if !vis_path.exists() {
+        let Some(mmproj) = eng.mmproj_path.clone() else {
+            anyhow::bail!("mmproj-Qwen4-35B-A3B-F16.gguf not found beside model");
+        };
+        eng.suspend_expert_cache_vram()?;
+        let out = std::process::Command::new("python")
+            .args([
+                "tools/vision_encode.py",
+                &mmproj,
+                &img_path.to_string_lossy(),
+                &vis_path.to_string_lossy(),
+            ])
+            .output();
+        let _ = eng.resume_expert_cache_vram();
+        let out = out?;
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("vision_encode.py failed: {}", err_txt.trim());
+        }
+        println!(
+            "[VISION] encoded {} -> {}",
+            img_id,
+            String::from_utf8_lossy(&out.stdout).trim()
+        );
+    }
+
+    let raw = fs::read(&vis_path)?;
+    if raw.len() < 8 {
+        anyhow::bail!("corrupt .vis cache for {}", img_id);
+    }
+    let n_vis = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let dim = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    if dim != eng.cfg.n_embd || raw.len() < 8 + n_vis * dim * 4 {
+        anyhow::bail!("vision embedding dim mismatch ({} vs {})", dim, eng.cfg.n_embd);
+    }
+    let mut vecs = Vec::with_capacity(n_vis);
+    let mut off = 8usize;
+    for _ in 0..n_vis {
+        let mut v = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            v.push(f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]));
+            off += 4;
+        }
+        vecs.push(v);
+    }
+    Ok(vecs)
+}
+
 /// Generates a JSON object with `{` already prefilled at the end of `prompt_str`,
 /// tracking JSON string literals & escapes so `{}` inside code strings never trip early stop.
 fn run_json_generation_brace_balanced(
@@ -1805,15 +1861,43 @@ fn handle_client(
             };
 
             let mut prompt_session = session.clone();
-            if !effective_images.is_empty() {
-                if let Some(last_u) = prompt_session.messages.last_mut() {
-                    last_u.content.push_str(&format!(
-                        "\n\n[Система: пользователь прикрепил {} изображ. ({}), но файл mmproj-Qwen4-35B-A3B.gguf ещё не загружен на диске — честно сообщи об этом, если требуется анализ самой картинки.]",
-                        effective_images.len(),
-                        effective_images.join(", ")
-                    ));
+            let mut vis_queue: Vec<Vec<f32>> = Vec::new();
+            let has_any_images = prompt_session
+                .messages
+                .iter()
+                .any(|m| !m.archived && m.role == "user" && !m.images.is_empty());
+            if has_any_images {
+                for m in &mut prompt_session.messages {
+                    if m.archived || m.role != "user" || m.images.is_empty() {
+                        continue;
+                    }
+                    let mut vis_prefix = String::new();
+                    for img_id in &m.images {
+                        match load_or_encode_image_vis(eng, img_id) {
+                            Ok(vecs) => {
+                                let n = vecs.len();
+                                vis_prefix.push_str("<|vision_start|>");
+                                for _ in 0..n {
+                                    vis_prefix.push_str("<|image_pad|>");
+                                }
+                                vis_prefix.push_str("<|vision_end|>\n");
+                                vis_queue.extend(vecs);
+                            }
+                            Err(e) => {
+                                eprintln!("[VISION] error for {}: {}", img_id, e);
+                                vis_prefix.push_str(&format!(
+                                    "[Система: не удалось закодировать фото {}: {}]\n",
+                                    img_id, e
+                                ));
+                            }
+                        }
+                    }
+                    if !vis_prefix.is_empty() {
+                        m.content = format!("{}{}", vis_prefix, m.content);
+                    }
                 }
             }
+            let _ = &effective_images;
             if effort == "rp" {
                 let recent_asst: Vec<&str> = prompt_session
                     .messages
@@ -2033,6 +2117,21 @@ fn handle_client(
                 }
 
                 let t_pf = Instant::now();
+                eng.vis_overrides.clear();
+                if !vis_queue.is_empty() {
+                    if let Some(&pad_id) = tok.token_to_id.get("<|image_pad|>") {
+                        let mut vi = 0usize;
+                        for (pos_idx, &tid) in prompt_slice.iter().enumerate() {
+                            if tid == pad_id && vi < vis_queue.len() {
+                                eng.vis_overrides.insert(pos_idx, vis_queue[vi].clone());
+                                vi += 1;
+                            }
+                        }
+                        if !eng.vis_overrides.is_empty() && round == 0 {
+                            eng.invalidate_prefix_cache();
+                        }
+                    }
+                }
                 // Align snapshot to a 4-token QSA indexer block boundary (and keep >=4 tail tokens fresh)
                 // so Turn N+1 never reads corrupted partial-block keys from idx_k_raw_cache!
                 let aligned_save = (prompt_slice.len().saturating_sub(4) / 4) * 4;
@@ -2046,6 +2145,7 @@ fn handle_client(
                     mtp_head.as_deref_mut(),
                     save_prefix_at,
                 )?;
+                eng.vis_overrides.clear();
                 let pf_ms = (t_pf.elapsed().as_secs_f64() * 1000.0) as u64;
                 if round == 0 {
                     first_pf_ms = pf_ms;

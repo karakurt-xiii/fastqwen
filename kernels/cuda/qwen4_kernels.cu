@@ -4484,4 +4484,63 @@ void fq_cuda_dflash_row_topk16(const float* logits, int32_t* out_ids, float* out
     dflash_row_topk16_kernel<<<batch, 256, 0, (cudaStream_t)stream>>>(logits, out_ids, out_vals, n_vocab);
 }
 
+// ============================================================================
+// Rank-1 lm_head LoRA (e.g. Qwen4-35B-A3B Russian-Fix-LoRA): ~6 us, 1 MB VRAM
+// ============================================================================
+__global__ void lm_head_lora_r1_dot_kernel(
+    const float* __restrict__ h,
+    const float* __restrict__ lora_a,
+    float* __restrict__ out_dot,
+    int n_embd,
+    float scale
+) {
+    int b = blockIdx.x;
+    const float* hb = h + (size_t)b * n_embd;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        sum += hb[i] * lora_a[i];
+    }
+    __shared__ float sdata[8];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) sdata[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sdata[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) out_dot[b] = v * scale;
+    }
+}
+
+__global__ void lm_head_lora_r1_add_kernel(
+    float* __restrict__ logits,
+    const float* __restrict__ lora_b,
+    const float* __restrict__ dot_scaled,
+    int n_vocab
+) {
+    int v = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (v >= n_vocab) return;
+    logits[(size_t)b * n_vocab + v] += dot_scaled[b] * lora_b[v];
+}
+
+void fq_cuda_lm_head_lora_r1(
+    const float* h,
+    const float* lora_a,
+    const float* lora_b,
+    float* dot_scratch,
+    float* logits,
+    int n_embd,
+    int n_vocab,
+    int batch,
+    float scale,
+    void* stream
+) {
+    cudaStream_t st = (cudaStream_t)stream;
+    lm_head_lora_r1_dot_kernel<<<batch, 256, 0, st>>>(h, lora_a, dot_scratch, n_embd, scale);
+    dim3 grid((n_vocab + 255) / 256, batch);
+    lm_head_lora_r1_add_kernel<<<grid, 256, 0, st>>>(logits, lora_b, dot_scratch, n_vocab);
+}
+
 } // extern "C"

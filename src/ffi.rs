@@ -61,6 +61,18 @@ extern "C" {
         qtype: i32, w: *const c_void, xq: *const c_void, y: *mut f32,
         out_dim: i32, in_dim: i32, batch: i32, stream: *mut c_void,
     );
+    pub fn fq_cuda_lm_head_lora_r1(
+        h: *const f32,
+        lora_a: *const f32,
+        lora_b: *const f32,
+        dot_scratch: *mut f32,
+        logits: *mut f32,
+        n_embd: i32,
+        n_vocab: i32,
+        batch: i32,
+        scale: f32,
+        stream: *mut c_void,
+    );
     pub fn fq_cuda_shexp_gate_up_silu_q4k(
         w_gate: *const c_void, w_up: *const c_void, x: *const f32, out: *mut f32,
         out_dim: i32, in_dim: i32, batch: i32, stream: *mut c_void,
