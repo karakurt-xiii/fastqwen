@@ -52,7 +52,7 @@ pub struct ChatMsg {
     #[serde(default)]
     pub rag_cards: Vec<ActivatedCard>,
     #[serde(default)]
-    pub original_en: String,
+    pub images: Vec<String>,
     pub timestamp: u64,
 }
 
@@ -86,8 +86,6 @@ pub struct ChatSession {
     pub reasoning_effort: String,
     #[serde(default = "default_web_mode")]
     pub web_mode: String,
-    #[serde(default)]
-    pub translate_mode: bool,
     #[serde(default)]
     pub world_id: Option<String>,
 }
@@ -192,7 +190,6 @@ impl ChatStore {
             min_p: default_min_p(),
             reasoning_effort: default_effort(),
             web_mode: default_web_mode(),
-            translate_mode: false,
             world_id: None,
         };
         self.save(&session)?;
@@ -374,94 +371,120 @@ pub fn build_recap_extraction_prompt(
     prev_recap: &str,
     existing_cards: &[MemoryCard],
     msgs_to_archive: &[&ChatMsg],
-    english_mode: bool,
 ) -> String {
     let mut transcript = String::new();
     for m in msgs_to_archive {
         let role = if m.role == "user" { "USER" } else { "ASSISTANT" };
-        let src = if english_mode && !m.original_en.is_empty() {
-            m.original_en.as_str()
-        } else {
-            m.content.as_str()
-        };
-        let body: String = src.chars().take(1800).collect();
+        let body: String = m.content.chars().take(1800).collect();
         transcript.push_str(&format!("[{}]: {}\n\n", role, body));
     }
 
     let mut existing_titles = String::new();
     for c in existing_cards.iter().take(24) {
-        existing_titles.push_str(&format!("- [{}] {}\n", c.category, c.title));
+        existing_titles.push_str(&format!("- [{}] {}: {}\n", c.category, c.title, c.content.chars().take(120).collect::<String>()));
     }
 
     let sys_ctx = if system_prompt.trim().is_empty() {
-        "(none)".to_string()
+        "(нет)".to_string()
     } else {
         system_prompt.trim().chars().take(2500).collect()
     };
 
-    if english_mode {
-        format!(
-            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+    format!(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
 <|im_start|>user\n\
-You are the memory compressor for FQ-CHAT. Compress the archived transcript into a concise factual recap and atomic RAG memory cards.\n\
-CRITICAL: Always respect the SESSION SYSTEM PROMPT / SETTING below as established ground truth — NEVER guess what the scenario is or write meta-commentary like 'the user seems to be playing a game'.\n\
-Output STRICT valid JSON only, in clear English, with this exact schema:\n\
+Ты — модуль памяти и вики чата FQ-CHAT. Твоя задача: сжать архивируемую часть переписки в компактный связный пересказ и обновить/создать атомарные карточки памяти этого чата.\n\
+ВАЖНО: Всегда учитывай СИСТЕМНУЮ ИНСТРУКЦИЮ ниже как установленный канон — НИКОГДА не гадай, что происходит, и не пиши мета-догадки.\n\
+Ответь СТРОГО валидным JSON без пояснений и без markdown-обёртки, в следующем формате:\n\
 {{\n\
-  \"recap\": \"Concise factual summary of the conversation/story so far (3-6 sentences, concrete facts, events, names, decisions, numbers)\",\n\
+  \"recap\": \"Связное резюме контекста (3-6 предложений, ключевые факты, решения, имена, числа, цели, на языке диалога)\",\n\
   \"cards\": [\n\
     {{\n\
       \"category\": \"FACT | DECISION | CODE | PREF | ENTITY\",\n\
-      \"title\": \"Short title (2-5 words)\",\n\
-      \"content\": \"Precise minimal summary (1-3 sentences)\",\n\
-      \"keywords\": [\"keyword1\", \"keyword2\", \"keyword3\"]\n\
-    }}\n\
-  ]\n\
-}}\n\
-Rules:\n\
-- Create 2 to 6 high-signal cards (do not duplicate existing cards, no filler).\n\
-- Preserve exact names, numbers, paths, relationships, and user preferences.\n\n\
-SESSION SYSTEM PROMPT / SETTING:\n{}\n\n\
-PREVIOUS RECAP:\n{}\n\n\
-EXISTING CARDS:\n{}\n\n\
-MESSAGES TO ARCHIVE:\n{}\n\
-Return ONLY JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>",
-            sys_ctx,
-            if prev_recap.trim().is_empty() { "(empty)" } else { prev_recap.trim() },
-            if existing_titles.is_empty() { "(none)" } else { &existing_titles },
-            transcript
-        )
-    } else {
-        format!(
-            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
-<|im_start|>user\n\
-Ты — модуль памяти чата FQ-CHAT. Твоя задача: сжать старую часть переписки в компактный рекап и извлечь атомарные карточки памяти для RAG.\n\
-ВАЖНО: Всегда учитывай СИСТЕМНУЮ ИНСТРУКЦИЮ / СЕТТИНГ ниже как установленный канон — НИКОГДА не гадай, что происходит, и не пиши мета-догадки вроде «похоже, это игра».\n\
-Ответь СТРОГО валидным JSON без пояснений снаружи, в следующем формате:\n\
-{{\n\
-  \"recap\": \"Краткое связное резюме всего предыдущего контекста (3-6 предложений, только ключевые факты, решения, имена, числа, цели, язык оригинала)\",\n\
-  \"cards\": [\n\
-    {{\n\
-      \"category\": \"FACT | DECISION | CODE | PREF | ENTITY\",\n\
-      \"title\": \"Короткий заголовок (2-5 слов)\",\n\
-      \"content\": \"Точная минимально-достаточная выжимка факта/решения/кода (1-3 предложения)\",\n\
+      \"title\": \"Короткий точный заголовок (2-5 слов)\",\n\
+      \"content\": \"Минимально-достаточная выжимка факта/решения/кода (1-3 предложения)\",\n\
       \"keywords\": [\"ключевое_слово1\", \"ключевое_слово2\", \"ключевое_слово3\"]\n\
     }}\n\
   ]\n\
 }}\n\
 Правила:\n\
-- Создай от 2 до 6 карточек только с реально полезной информацией (не дублируй уже существующие карточки, не пиши воду).\n\
+- Создай или обнови 2–6 высокосигнальных карточек (если заголовок совпадает с существующей карточкой — обнови её суть без дубликатов).\n\
 - Сохраняй точные числа, имена, пути, названия технологий и предпочтения пользователя.\n\n\
-СИСТЕМНАЯ ИНСТРУКЦИЯ / СЕТТИНГ:\n{}\n\n\
-ПРЕДЫДУЩИЙ РЕКАП:\n{}\n\n\
-УЖЕ СУЩЕСТВУЮЩИЕ КАРТОЧКИ:\n{}\n\n\
+СИСТЕМНАЯ ИНСТРУКЦИЯ:\n{}\n\n\
+ПРЕДЫДУЩИЙ ПЕРЕСКАЗ:\n{}\n\n\
+СУЩЕСТВУЮЩИЕ КАРТОЧКИ ПАМЯТИ ЧАТА:\n{}\n\n\
 СООБЩЕНИЯ ДЛЯ СЖАТИЯ:\n{}\n\
-Верни только JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>",
-            sys_ctx,
-            if prev_recap.is_empty() { "(нет)" } else { prev_recap },
-            if existing_titles.is_empty() { "(нет)" } else { &existing_titles },
-            transcript
-        )
+Верни только JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>\n{{",
+        sys_ctx,
+        if prev_recap.trim().is_empty() { "(нет)" } else { prev_recap.trim() },
+        if existing_titles.is_empty() { "(нет)" } else { &existing_titles },
+        transcript
+    )
+}
+
+/// Sleep-Time Consolidation ("Сон") for regular chats: updates `recap_summary` and
+/// upserts structured per-chat memory wiki cards WITHOUT archiving active messages.
+pub fn build_chat_dream_prompt(
+    system_prompt: &str,
+    prev_recap: &str,
+    existing_cards: &[MemoryCard],
+    recent_msgs: &[ChatMsg],
+) -> String {
+    let mut transcript = String::new();
+    for m in recent_msgs {
+        let role = if m.role == "user" { "USER" } else { "ASSISTANT" };
+        let body: String = m.content.chars().take(1600).collect();
+        transcript.push_str(&format!("[{}]: {}\n\n", role, body));
     }
+
+    let mut existing_block = String::new();
+    for c in existing_cards.iter().take(28) {
+        existing_block.push_str(&format!(
+            "- [{}] {}: {} (kw: {})\n",
+            c.category,
+            c.title,
+            c.content.chars().take(180).collect::<String>(),
+            c.keywords.join(", ")
+        ));
+    }
+
+    let sys_ctx = if system_prompt.trim().is_empty() {
+        "(нет)".to_string()
+    } else {
+        system_prompt.trim().chars().take(2000).collect()
+    };
+
+    format!(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+<|im_start|>user\n\
+Ты — модуль «Сон» (Sleep-Time Consolidation) локальной памяти чата FQ-CHAT.\n\
+Перевари последние реплики диалога в актуальный краткий пересказ и обновлённую базу карточек памяти (мини-вики именно этого чата).\n\
+Правила:\n\
+- Если новый факт уточняет или опровергает существующую карточку — верни карточку с ТЕМ ЖЕ `title` и обновлённым `content` (разрешай противоречия, не плоди дубли).\n\
+- Извлекай имена, проекты, решения, предпочтения, технические детали, пути, числа и договорённости (1–5 карточек).\n\
+- Не пиши воду и мета-комментарии; язык — как в диалоге.\n\
+Ответь СТРОГО валидным JSON без markdown-обёртки:\n\
+{{\n\
+  \"recap\": \"Актуальная связная выжимка диалога (2-5 предложений)\",\n\
+  \"cards\": [\n\
+    {{\n\
+      \"category\": \"FACT | DECISION | CODE | PREF | ENTITY\",\n\
+      \"title\": \"Короткий заголовок (2-5 слов)\",\n\
+      \"content\": \"Актуальная скомпилированная истина (1-3 предложения)\",\n\
+      \"keywords\": [\"тег1\", \"тег2\", \"тег3\"]\n\
+    }}\n\
+  ]\n\
+}}\n\n\
+СИСТЕМНАЯ ИНСТРУКЦИЯ:\n{}\n\n\
+ТЕКУЩИЙ ПЕРЕСКАЗ:\n{}\n\n\
+ТЕКУЩИЕ КАРТОЧКИ ПАМЯТИ:\n{}\n\n\
+ПОСЛЕДНИЕ РЕПЛИКИ:\n{}\n\
+Верни только JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>\n{{",
+        sys_ctx,
+        if prev_recap.trim().is_empty() { "(нет)" } else { prev_recap.trim() },
+        if existing_block.is_empty() { "(нет)" } else { &existing_block },
+        transcript
+    )
 }
 
 #[derive(Deserialize)]
@@ -488,15 +511,135 @@ fn default_cat() -> String {
     "FACT".to_string()
 }
 
+fn raw_card_to_memory_card(rc: RawCard, ts: u64, idx: usize) -> Option<MemoryCard> {
+    if rc.title.trim().is_empty() || rc.content.trim().is_empty() {
+        return None;
+    }
+    let cat = match rc.category.trim().to_uppercase().as_str() {
+        "FACT" | "DECISION" | "CODE" | "PREF" | "ENTITY" => rc.category.trim().to_uppercase(),
+        _ => "FACT".to_string(),
+    };
+    Some(MemoryCard {
+        id: format!("card-{}-{}", ts, idx),
+        category: cat,
+        title: rc.title.trim().to_string(),
+        content: rc.content.trim().to_string(),
+        keywords: rc
+            .keywords
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect(),
+        pinned: false,
+        created_at: ts,
+    })
+}
+
+fn extract_partial_json_string_field(raw: &str, field_name: &str) -> Option<String> {
+    let needle = format!("\"{}\"", field_name);
+    let idx = raw.find(&needle)?;
+    let rest = raw[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            break;
+        }
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn extract_complete_cards_from_partial(raw: &str, ts: u64) -> Vec<MemoryCard> {
+    let mut cards = Vec::new();
+    let Some(idx) = raw.find("\"cards\"") else {
+        return cards;
+    };
+    let bytes = raw.as_bytes();
+    let mut i = idx + 7;
+    while i < bytes.len() && bytes[i] != b'[' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return cards;
+    }
+    i += 1;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b']' {
+            break;
+        }
+        if bytes[i] == b'{' {
+            let obj_start = i;
+            let mut depth = 1i32;
+            let mut in_str = false;
+            let mut esc = false;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            if depth == 0 {
+                if let Ok(rc) = serde_json::from_str::<RawCard>(&raw[obj_start..i]) {
+                    if let Some(mc) = raw_card_to_memory_card(rc, ts, cards.len()) {
+                        cards.push(mc);
+                    }
+                }
+            } else {
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    cards
+}
+
 pub fn parse_recap_json(raw: &str, fallback_prev: &str) -> (String, Vec<MemoryCard>) {
-    // Extract outermost {...} JSON object even if model wrapped in ```json ... ```
+    let ts = now_unix();
     let json_slice = match (raw.find('{'), raw.rfind('}')) {
         (Some(s), Some(e)) if e > s => &raw[s..=e],
         _ => raw,
     };
 
     if let Ok(parsed) = serde_json::from_str::<RawRecapOutput>(json_slice) {
-        let ts = now_unix();
         let recap = if parsed.recap.trim().is_empty() {
             fallback_prev.to_string()
         } else {
@@ -504,34 +647,49 @@ pub fn parse_recap_json(raw: &str, fallback_prev: &str) -> (String, Vec<MemoryCa
         };
         let mut cards = Vec::new();
         for (i, rc) in parsed.cards.into_iter().enumerate() {
-            if rc.title.trim().is_empty() || rc.content.trim().is_empty() {
-                continue;
+            if let Some(mc) = raw_card_to_memory_card(rc, ts, i) {
+                cards.push(mc);
             }
-            let cat = match rc.category.trim().to_uppercase().as_str() {
-                "FACT" | "DECISION" | "CODE" | "PREF" | "ENTITY" => rc.category.trim().to_uppercase(),
-                _ => "FACT".to_string(),
-            };
-            cards.push(MemoryCard {
-                id: format!("card-{}-{}", ts, i),
-                category: cat,
-                title: rc.title.trim().to_string(),
-                content: rc.content.trim().to_string(),
-                keywords: rc.keywords,
-                pinned: false,
-                created_at: ts,
-            });
         }
         return (recap, cards);
     }
 
-    // Graceful fallback if JSON was truncated: preserve raw text as recap
-    let clean = raw.trim();
-    let recap = if clean.is_empty() {
-        fallback_prev.to_string()
-    } else {
-        clean.chars().take(1200).collect()
-    };
-    (recap, Vec::new())
+    let recap = extract_partial_json_string_field(raw, "recap")
+        .unwrap_or_else(|| fallback_prev.to_string());
+    let cards = extract_complete_cards_from_partial(raw, ts);
+    (recap, cards)
+}
+
+pub fn apply_chat_cards_upsert(
+    session: &mut ChatSession,
+    new_recap: String,
+    parsed_cards: Vec<MemoryCard>,
+) -> Vec<MemoryCard> {
+    if !new_recap.trim().is_empty() {
+        session.recap_summary = new_recap.trim().to_string();
+    }
+    let mut touched = Vec::new();
+    for card in parsed_cards {
+        let norm = card.title.trim().to_lowercase();
+        if let Some(existing) = session
+            .cards
+            .iter_mut()
+            .find(|ec| ec.title.trim().to_lowercase() == norm)
+        {
+            existing.category = card.category.clone();
+            existing.content = card.content.clone();
+            for kw in &card.keywords {
+                if !existing.keywords.iter().any(|k| k.eq_ignore_ascii_case(kw)) {
+                    existing.keywords.push(kw.clone());
+                }
+            }
+            touched.push(existing.clone());
+        } else {
+            touched.push(card.clone());
+            session.cards.push(card);
+        }
+    }
+    touched
 }
 
 pub fn build_memory_system_block(recap: &str, active_cards: &[(MemoryCard, u32)]) -> String {
@@ -552,4 +710,69 @@ pub fn build_memory_system_block(recap: &str, active_cards: &[(MemoryCard, u32)]
     }
     s.push_str("[КОНЕЦ ПАМЯТИ]\n");
     s
+}
+
+#[cfg(test)]
+mod recap_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_full_json() {
+        let raw = r#"{"recap": "Обсудили проект FastQwen.", "cards": [{"category": "FACT", "title": "Движок", "content": "Rust + CUDA.", "keywords": ["rust", "cuda"]}]}"#;
+        let (recap, cards) = parse_recap_json(raw, "prev");
+        assert_eq!(recap, "Обсудили проект FastQwen.");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title, "Движок");
+    }
+
+    #[test]
+    fn test_truncated_json_recovers_clean_recap_and_complete_cards() {
+        let raw = r#"{"recap": "Говорили о \"Менталисте\" и Патрике Джейне.", "cards": [{"category": "ENTITY", "title": "Патрик Джейн", "content": "Консультант КБР.", "keywords": ["джейн"]}, {"category": "FACT", "title": "Обрезанная карточка", "content": "Незакончен"#;
+        let (recap, cards) = parse_recap_json(raw, "prev");
+        assert_eq!(recap, "Говорили о \"Менталисте\" и Патрике Джейне.");
+        assert!(!recap.contains('{'));
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].title, "Патрик Джейн");
+    }
+
+    #[test]
+    fn test_braces_inside_code_card() {
+        let raw = r#"{"recap": "Код на Rust.", "cards": [{"category": "CODE", "title": "Main fn", "content": "fn main() { let x = {}; }", "keywords": ["rust"]}, {"category": "FACT", "title": "Cut"#;
+        let (recap, cards) = parse_recap_json(raw, "prev");
+        assert_eq!(recap, "Код на Rust.");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].content, "fn main() { let x = {}; }");
+    }
+
+    #[test]
+    fn test_upsert_merges_by_title() {
+        let mut session: ChatSession = serde_json::from_str(
+            r#"{"id":"c1","title":"T","created_at":1,"updated_at":1,"cards":[{"id":"old","category":"FACT","title":"Кот","content":"Серый","keywords":["кот"],"pinned":false,"created_at":1}]}"#,
+        )
+        .unwrap();
+        let new_cards = vec![MemoryCard {
+            id: "n1".into(),
+            category: "ENTITY".into(),
+            title: "кот".into(),
+            content: "Невская маскарадная, 6 кг".into(),
+            keywords: vec!["кот".into(), "пунш".into()],
+            pinned: false,
+            created_at: 2,
+        }];
+        let touched = apply_chat_cards_upsert(&mut session, "Новый рекап".into(), new_cards);
+        assert_eq!(touched.len(), 1);
+        assert_eq!(session.cards.len(), 1);
+        assert_eq!(session.cards[0].content, "Невская маскарадная, 6 кг");
+        assert_eq!(session.cards[0].keywords.len(), 2);
+        assert_eq!(session.recap_summary, "Новый рекап");
+    }
+
+    #[test]
+    fn test_legacy_session_json_with_removed_translator_fields() {
+        let raw = r#"{"id":"c1","title":"Old","created_at":1,"updated_at":1,"translate_mode":true,"messages":[{"id":"m1","role":"assistant","content":"Привет","original_en":"Hello","timestamp":1}]}"#;
+        let parsed: ChatSession = serde_json::from_str(raw).expect("legacy json must parse");
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].content, "Привет");
+        assert!(parsed.messages[0].images.is_empty());
+    }
 }

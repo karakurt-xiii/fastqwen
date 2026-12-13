@@ -39,7 +39,7 @@ export interface ChatMsg {
   gen_tokens: number;
   think_ms: number;
   rag_cards: ActivatedCard[];
-  original_en?: string;
+  images?: string[];
   timestamp: number;
 }
 
@@ -60,7 +60,6 @@ export interface ChatSession {
   min_p?: number;
   reasoning_effort?: ReasoningEffort;
   web_mode?: WebMode;
-  translate_mode?: boolean;
   world_id?: string | null;
 }
 
@@ -151,8 +150,6 @@ export interface StreamCallbacks {
     summary: string;
     elapsed_ms: number;
   }) => void;
-  onTranslateStatus?: (data: { stage: 'ru_to_en' | 'en_to_ru' }) => void;
-  onTranslateChunk?: (data: { content: string }) => void;
   onDone?: (data: {
     message: ChatMsg;
     active_tokens: number;
@@ -246,4 +243,12 @@ export interface DreamResponse {
   entries_updated: number;
   events_added: number;
   elapsed_sec: number;
+}
+
+export interface ChatDreamResponse {
+  session: ChatSession;
+  cards_updated: number;
+  elapsed_sec: number;
+  active_tokens: number;
+  max_ctx: number;
 }

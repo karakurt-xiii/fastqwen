@@ -305,7 +305,7 @@ mod tests {
                 gen_tokens: 0,
                 think_ms: 0,
                 rag_cards: Vec::new(),
-                original_en: String::new(),
+                images: Vec::new(),
                 timestamp: 0,
             },
         ];
@@ -328,7 +328,7 @@ mod tests {
                 gen_tokens: 0,
                 think_ms: 0,
                 rag_cards: Vec::new(),
-                original_en: String::new(),
+                images: Vec::new(),
                 timestamp: 0,
             },
         ];

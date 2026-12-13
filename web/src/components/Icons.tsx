@@ -141,3 +141,24 @@ export const CloseIcon: React.FC<IconProps> = ({ className = '', size = 14 }) =>
     <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" strokeWidth="1.4" />
   </svg>
 );
+
+/** Regenerate circular arrow */
+export const RegenerateIcon: React.FC<IconProps> = ({ className = '', size = 13 }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className}>
+    <path
+      d="M12.5 8A4.5 4.5 0 1 1 11.1 4.8L13 6.5M13 3.2V6.5H9.7"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="square"
+    />
+  </svg>
+);
+
+/** Image / photo attachment */
+export const ImageIcon: React.FC<IconProps> = ({ className = '', size = 14 }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className}>
+    <rect x="2.2" y="3" width="11.6" height="10" stroke="currentColor" strokeWidth="1.3" />
+    <circle cx="5.7" cy="6.2" r="1.1" fill="currentColor" />
+    <path d="M2.6 11.4L6.2 8.2L8.8 10.6L11 8.8L13.5 11.4" stroke="currentColor" strokeWidth="1.3" />
+  </svg>
+);

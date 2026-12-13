@@ -11,7 +11,6 @@ mod rp;
 mod server;
 mod sherlock;
 mod tokenizer;
-mod translator;
 mod web_tools;
 mod wiki;
 mod world;

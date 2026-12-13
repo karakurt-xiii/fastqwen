@@ -59,7 +59,7 @@ fn toolkit_block() -> String {
     out
 }
 
-pub fn rp_system_instructions(english_mode: bool) -> String {
+pub fn rp_system_instructions() -> String {
     let mut s = String::new();
 
     s.push_str("ROLE: You are the director, the camera, the boom mic, and every NPC in the scene. The player controls `you` and nothing else.\n\n");
@@ -83,11 +83,9 @@ pub fn rp_system_instructions(english_mode: bool) -> String {
          (c) CAMERA CHECK: ruthlessly cut every 'like a...' simile, every 'as if', every 'mask slips', every 'revealing...', and every mind-reading explanation from the draft.\n\n",
     );
 
-    s.push_str(if english_mode {
-        "LANGUAGE: Write in crisp literary English. Short sentences. Concrete nouns. No ornament.\n"
-    } else {
-        "LANGUAGE: Match the user's language exactly. Crisp literary register in that language. No ornament.\n"
-    });
+    s.push_str(
+        "LANGUAGE: Match the user's language exactly. Crisp literary register in that language. No ornament.\n",
+    );
 
     s
 }
@@ -204,23 +202,20 @@ mod tests {
 
     #[test]
     fn instructions_carry_laws_toolkit_and_audit_order() {
-        let en = rp_system_instructions(true);
-        assert!(en.contains("ZERO GODMODDING"));
-        assert!(en.contains("CAMERA"));
-        assert!(en.contains("[FINAL AUDIT"));
-        assert!(en.contains("NPC knows ONLY:"));
+        let local = rp_system_instructions();
+        assert!(local.contains("ZERO GODMODDING"));
+        assert!(local.contains("CAMERA"));
+        assert!(local.contains("[FINAL AUDIT"));
+        assert!(local.contains("NPC knows ONLY:"));
 
         for lens in DIRECTOR_LENSES {
-            assert!(en.contains(lens), "missing lens: {}", lens);
+            assert!(local.contains(lens), "missing lens: {}", lens);
         }
 
-        let draft = en.find("[DIRECTING & DRAFT]").expect("draft step");
-        let audit = en.find("[FINAL AUDIT").expect("audit step");
+        let draft = local.find("[DIRECTING & DRAFT]").expect("draft step");
+        let audit = local.find("[FINAL AUDIT").expect("audit step");
         assert!(draft < audit, "audit must follow draft");
-
-        let local = rp_system_instructions(false);
         assert!(local.contains("Match the user's language"));
-        assert!(en.contains("crisp literary English"));
     }
 
     #[test]

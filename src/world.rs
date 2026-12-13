@@ -611,7 +611,6 @@ pub fn build_dreaming_prompt(
     world: &WorldState,
     system_prompt: &str,
     recent_messages: &[ChatMsg],
-    english_mode: bool,
 ) -> String {
     let mut p = String::new();
     p.push_str("=== DREAMING PASS (offline consolidation) ===\n\n");
@@ -623,44 +622,22 @@ pub fn build_dreaming_prompt(
     p.push_str("\n--- END WORLD STATE ---\n\n");
     p.push_str("--- RECENT TURNS ---\n");
     for m in recent_messages {
-        let body = if english_mode && !m.original_en.is_empty() {
-            m.original_en.clone()
-        } else {
-            m.content.clone()
-        };
-        p.push_str(&format!("{}: {}\n", m.role, body.trim()));
+        p.push_str(&format!("{}: {}\n", m.role, m.content.trim()));
     }
     p.push_str("--- END RECENT TURNS ---\n\n");
-
-    if english_mode {
-        p.push_str(
-            "Consolidate the recent turns into the world. Update the scene HUD and the living \
-             lorebook. Use [[wikilinks]] inside compiled_truth to connect entities.\n\n",
-        );
-        p.push_str("Reply with STRICT JSON only, no prose, no code fences:\n");
-        p.push_str(
-            "{\n  \"scene\": {\n    \"location\": \"...\",\n    \"time\": \"...\",\n    \
-             \"present_characters\": [\"...\"],\n    \"absent_characters\": [\"...\"],\n    \
-             \"active_hooks\": [\"...\"],\n    \"notes\": \"...\"\n  },\n  \"upsert_entries\": [\n    {\n      \
-             \"name\": \"...\",\n      \"kind\": \"character|location|faction|item|event|rule\",\n      \
-             \"triggers\": [\"...\"],\n      \"compiled_truth\": \"...\",\n      \"voice_profile\": \"(for CHARACTER: speech cadence, jargon/profanity/formality, physical habit while speaking)\",\n      \"new_events\": [\n        \
-             { \"event\": \"...\", \"witnesses\": [\"...\"] }\n      ]\n    }\n  ]\n}\n",
-        );
-    } else {
-        p.push_str(
-            "Сконсолидируй последние реплики в мир. Обнови HUD сцены и живой лорбук. \
-             Используй [[wikilinks]] внутри compiled_truth для связей между сущностями.\n\n",
-        );
-        p.push_str("Ответь СТРОГИМ JSON только, без прозы и без code fences:\n");
-        p.push_str(
-            "{\n  \"scene\": {\n    \"location\": \"...\",\n    \"time\": \"...\",\n    \
-             \"present_characters\": [\"...\"],\n    \"absent_characters\": [\"...\"],\n    \
-             \"active_hooks\": [\"...\"],\n    \"notes\": \"...\"\n  },\n  \"upsert_entries\": [\n    {\n      \
-             \"name\": \"...\",\n      \"kind\": \"CHARACTER|LOCATION|FACTION|ITEM|LORE\",\n      \
-             \"triggers\": [\"...\"],\n      \"compiled_truth\": \"...\",\n      \"voice_profile\": \"(для CHARACTER: темп речи, мат/жаргон/сухость, привычка рук/взгляда)\",\n      \"new_events\": [\n        \
-             { \"event\": \"...\", \"witnesses\": [\"...\"] }\n      ]\n    }\n  ]\n}\n",
-        );
-    }
+    p.push_str(
+        "Сконсолидируй последние реплики в мир (на языке переписки). Обнови HUD сцены и живой лорбук. \
+         Используй [[wikilinks]] внутри compiled_truth для связей между сущностями.\n\n",
+    );
+    p.push_str("Ответь СТРОГИМ JSON только, без прозы и без code fences:\n");
+    p.push_str(
+        "{\n  \"scene\": {\n    \"location\": \"...\",\n    \"time\": \"...\",\n    \
+         \"present_characters\": [\"...\"],\n    \"absent_characters\": [\"...\"],\n    \
+         \"active_hooks\": [\"...\"],\n    \"notes\": \"...\"\n  },\n  \"upsert_entries\": [\n    {\n      \
+         \"name\": \"...\",\n      \"kind\": \"CHARACTER|LOCATION|FACTION|ITEM|LORE\",\n      \
+         \"triggers\": [\"...\"],\n      \"compiled_truth\": \"...\",\n      \"voice_profile\": \"(для CHARACTER: темп речи, мат/жаргон/сухость, привычка рук/взгляда)\",\n      \"new_events\": [\n        \
+         { \"event\": \"...\", \"witnesses\": [\"...\"] }\n      ]\n    }\n  ]\n}\n",
+    );
     p
 }
 
@@ -671,7 +648,6 @@ pub fn build_micro_dream_prompt(
     world: &WorldState,
     system_prompt: &str,
     last_exchange: &[ChatMsg],
-    english_mode: bool,
 ) -> String {
     let mut p = String::new();
     p.push_str("=== MICRO-DREAM (fast 1-turn delta update) ===\n");
@@ -687,12 +663,7 @@ pub fn build_micro_dream_prompt(
     p.push_str(&if names.is_empty() { "(none)".to_string() } else { names.join(", ") });
     p.push_str("\n\nLAST TURN:\n");
     for m in last_exchange {
-        let body = if english_mode && !m.original_en.is_empty() {
-            m.original_en.as_str()
-        } else {
-            m.content.as_str()
-        };
-        p.push_str(&format!("{}: {}\n", m.role, clip(body.trim(), 1400)));
+        p.push_str(&format!("{}: {}\n", m.role, clip(m.content.trim(), 1400)));
     }
     p.push_str(
         "\nReturn ONLY a tiny, strict JSON delta (no prose, no fences). Keep every string ultra-brief (<= 15 words) so the entire JSON fits under 300 tokens. \
@@ -902,7 +873,7 @@ mod tests {
             gen_tokens: 0,
             think_ms: 0,
             rag_cards: Vec::new(),
-            original_en: String::new(),
+            images: Vec::new(),
             timestamp: 0,
         }
     }

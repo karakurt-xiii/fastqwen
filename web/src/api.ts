@@ -51,6 +51,8 @@ export const api = {
       body: JSON.stringify({ name }),
     }),
   getWorld: (id: string) => jsonReq<import('./types').WorldState>(`/api/worlds/${encodeURIComponent(id)}`),
+  deleteWorld: (id: string) =>
+    jsonReq<{ ok: boolean }>(`/api/worlds/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   saveWorldScene: (id: string, scene: import('./types').SceneHud) =>
     jsonReq<import('./types').WorldState>(`/api/worlds/${encodeURIComponent(id)}/scene`, {
       method: 'PUT',
@@ -85,6 +87,21 @@ export const api = {
     jsonReq<import('./types').DreamResponse>(`/api/chats/${chatId}/dream`, { method: 'POST' }),
   triggerMicroDream: (chatId: string) =>
     jsonReq<import('./types').DreamResponse>(`/api/chats/${chatId}/micro-dream`, { method: 'POST' }),
+  triggerChatDream: (chatId: string) =>
+    jsonReq<import('./types').ChatDreamResponse>(`/api/chats/${chatId}/chat-dream`, { method: 'POST' }),
+
+  async uploadImage(blob: Blob): Promise<{ id: string; url: string }> {
+    const res = await fetch('/api/uploads', {
+      method: 'POST',
+      headers: { 'Content-Type': blob.type || 'image/jpeg' },
+      body: blob,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => res.statusText);
+      throw new Error(`Upload HTTP ${res.status}: ${txt}`);
+    }
+    return res.json() as Promise<{ id: string; url: string }>;
+  },
 
   listChats: () => jsonReq<ChatSummaryItem[]>('/api/chats'),
 
@@ -98,7 +115,6 @@ export const api = {
     min_p?: number;
     reasoning_effort?: string;
     web_mode?: string;
-    translate_mode?: boolean;
     world_id?: string | null;
   }) =>
     jsonReq<ChatSessionResponse>('/api/chats', {
@@ -113,7 +129,6 @@ export const api = {
         min_p: opts?.min_p ?? null,
         reasoning_effort: opts?.reasoning_effort ?? null,
         web_mode: opts?.web_mode ?? null,
-        translate_mode: opts?.translate_mode ?? null,
         world_id: opts?.world_id ?? null,
       }),
     }),
@@ -133,7 +148,6 @@ export const api = {
       min_p?: number;
       reasoning_effort?: string;
       web_mode?: string;
-      translate_mode?: boolean;
       world_id?: string | null;
     },
   ) =>
@@ -175,10 +189,11 @@ export const api = {
       method: 'DELETE',
     }),
 
-  deleteMessage: (chatId: string, messageId: string) =>
-    jsonReq<ChatSessionResponse>(`/api/chats/${chatId}/messages/${messageId}`, {
-      method: 'DELETE',
-    }),
+  deleteMessage: (chatId: string, messageId: string, truncate = false) =>
+    jsonReq<ChatSessionResponse>(
+      `/api/chats/${chatId}/messages/${encodeURIComponent(messageId)}${truncate ? '?truncate=1' : ''}`,
+      { method: 'DELETE' },
+    ),
 
   deleteThought: (chatId: string, messageId: string) =>
     jsonReq<ChatSessionResponse>(`/api/chats/${chatId}/messages/${messageId}/thought`, {
@@ -207,8 +222,9 @@ export const api = {
       top_k: number;
       min_p: number;
       web_mode: 'off' | 'fast' | 'tor';
-      translate_mode?: boolean;
       director_note?: string;
+      regenerate?: boolean;
+      images?: string[];
       max_tokens?: number;
     },
     callbacks: StreamCallbacks,
@@ -225,8 +241,9 @@ export const api = {
         top_k: payload.top_k,
         min_p: payload.min_p,
         web_mode: payload.web_mode,
-        translate_mode: payload.translate_mode ?? false,
         director_note: payload.director_note?.trim() ? payload.director_note.trim() : null,
+        regenerate: payload.regenerate ?? false,
+        images: payload.images && payload.images.length > 0 ? payload.images : [],
         max_tokens: payload.max_tokens ?? 24576,
       }),
       signal,
@@ -279,12 +296,6 @@ export const api = {
             break;
           case 'tool_done':
             callbacks.onToolDone?.(parsed);
-            break;
-          case 'translate_status':
-            callbacks.onTranslateStatus?.(parsed);
-            break;
-          case 'translate_chunk':
-            callbacks.onTranslateChunk?.(parsed);
             break;
           case 'done':
             callbacks.onDone?.(parsed);

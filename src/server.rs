@@ -2,8 +2,9 @@ use crate::engine::Qwen4Engine;
 use crate::ffi::fg_cuda_mem_info;
 use crate::mtp::MtpHead;
 use crate::rag::{
-    build_memory_system_block, build_recap_extraction_prompt, now_unix, parse_recap_json,
-    retrieve_relevant_cards, ActivatedCard, ChatMsg, ChatSession, ChatStore, MemoryCard,
+    apply_chat_cards_upsert, build_chat_dream_prompt, build_memory_system_block,
+    build_recap_extraction_prompt, now_unix, parse_recap_json, retrieve_relevant_cards,
+    ActivatedCard, ChatMsg, ChatSession, ChatStore, MemoryCard,
 };
 use crate::rp::{
     build_recent_slop_reminder, build_rp_think_seed, format_director_note_block,
@@ -16,7 +17,6 @@ use crate::sherlock::{
     prompt_plan_tactics, SherlockPhase,
 };
 use crate::tokenizer::QwenTokenizer;
-use crate::translator::TranslatorClient;
 use crate::web_tools::{
     builtin_web_tools_json, detect_tor_proxy, execute_builtin_web_tool, extract_qwen4_tool_calls,
     render_qwen4_assistant_tool_calls, render_qwen4_tools_block, tool_call_target_label, WebMode,
@@ -113,8 +113,6 @@ struct OpenAiChatReq {
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     web_mode: Option<String>,
-    #[serde(default)]
-    translate_mode: Option<bool>,
 }
 
 fn default_max_tokens() -> usize {
@@ -142,8 +140,6 @@ struct CreateChatReq {
     #[serde(default)]
     web_mode: Option<String>,
     #[serde(default)]
-    translate_mode: Option<bool>,
-    #[serde(default)]
     world_id: Option<String>,
 }
 
@@ -169,8 +165,6 @@ struct PatchChatReq {
     reasoning_effort: Option<String>,
     #[serde(default)]
     web_mode: Option<String>,
-    #[serde(default)]
-    translate_mode: Option<bool>,
     #[serde(default)]
     world_id: Option<String>,
 }
@@ -216,9 +210,11 @@ struct SendMessageReq {
     #[serde(default)]
     web_mode: Option<String>,
     #[serde(default)]
-    translate_mode: Option<bool>,
-    #[serde(default)]
     director_note: Option<String>,
+    #[serde(default)]
+    regenerate: bool,
+    #[serde(default)]
+    images: Vec<String>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
 }
@@ -299,6 +295,7 @@ fn mime_for_path(p: &Path) -> &'static str {
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
         "ttf" => "font/ttf",
@@ -509,7 +506,96 @@ fn estimate_active_tokens(session: &ChatSession, tok: &QwenTokenizer) -> usize {
     tok.encode(&prompt, false).len()
 }
 
-/// Runs Qwen 4 to compact the oldest unarchived messages of `session` into `recap_summary` + RAG `cards[]`!
+/// Returns `Some(tokens.len() - window)` if the trailing `window` tokens repeat
+/// an identical contiguous slice earlier in `tokens[..tokens.len() - window]`.
+pub fn detect_verbatim_repeat(tokens: &[i32], window: usize) -> Option<usize> {
+    if window == 0 || tokens.len() < window * 2 {
+        return None;
+    }
+    let split = tokens.len() - window;
+    let tail = &tokens[split..];
+    if tokens[..split].windows(window).any(|w| w == tail) {
+        Some(split)
+    } else {
+        None
+    }
+}
+
+pub fn validate_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("jpg")
+    } else if bytes.len() >= 4
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4E
+        && bytes[3] == 0x47
+    {
+        Some("png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Generates a JSON object with `{` already prefilled at the end of `prompt_str`,
+/// tracking JSON string literals & escapes so `{}` inside code strings never trip early stop.
+fn run_json_generation_brace_balanced(
+    eng: &mut Qwen4Engine,
+    tok: &QwenTokenizer,
+    prompt_str: &str,
+    gen_cap: usize,
+) -> Result<String> {
+    let prompt_ids = tok.encode(prompt_str, false);
+    let max_ctx = eng.cfg.max_ctx;
+    let trimmed_ids = if prompt_ids.len() + gen_cap + 64 > max_ctx {
+        &prompt_ids[prompt_ids.len().saturating_sub(max_ctx.saturating_sub(gen_cap + 64))..]
+    } else {
+        &prompt_ids[..]
+    };
+
+    eng.invalidate_prefix_cache();
+    let (mut next_tok, _) = eng.prefill_cached(trimmed_ids, None)?;
+    let mut pos = trimmed_ids.len();
+    let mut raw_bytes: Vec<u8> = vec![b'{'];
+    let mut brace_depth: i32 = 1;
+    let mut in_str = false;
+    let mut esc = false;
+
+    for _ in 0..gen_cap {
+        if next_tok == tok.eos_id || next_tok == tok.im_end_id || next_tok == tok.pad_id {
+            break;
+        }
+        let piece = tok.decode_token_bytes(next_tok);
+        for &b in &piece {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth -= 1;
+            }
+        }
+        raw_bytes.extend_from_slice(&piece);
+        if brace_depth <= 0 || pos + 1 >= max_ctx {
+            break;
+        }
+        next_tok = eng.forward_doorbell_b1(next_tok, pos, 0.2, 5, 0.35);
+        pos += 1;
+    }
+    eng.invalidate_prefix_cache();
+    Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
+}
+
+/// Runs Qwen 4 to compact the oldest unarchived messages of `session` into `recap_summary` + per-chat cards!
 fn run_session_recap(
     session: &mut ChatSession,
     eng: &mut Qwen4Engine,
@@ -538,56 +624,19 @@ fn run_session_recap(
         &session.recap_summary,
         &session.cards,
         &to_archive_refs,
-        session.translate_mode,
     );
-    let prompt_ids = tok.encode(&extract_prompt, false);
-    let max_ctx = eng.cfg.max_ctx;
-    let trimmed_ids = if prompt_ids.len() + 700 > max_ctx {
-        &prompt_ids[prompt_ids.len().saturating_sub(max_ctx - 700)..]
-    } else {
-        &prompt_ids[..]
-    };
-
-    eng.invalidate_prefix_cache();
-    let (mut next_tok, _) = eng.prefill_cached(trimmed_ids, None)?;
-    let mut pos = trimmed_ids.len();
-    let mut raw_bytes = Vec::new();
-
-    for _ in 0..640 {
-        if next_tok == tok.eos_id || next_tok == tok.im_end_id || next_tok == tok.pad_id {
-            break;
-        }
-        raw_bytes.extend_from_slice(&tok.decode_token_bytes(next_tok));
-        if pos + 1 >= max_ctx {
-            break;
-        }
-        next_tok = eng.forward_doorbell_b1(next_tok, pos, 0.0, 1, 0.0);
-        pos += 1;
-    }
-    eng.invalidate_prefix_cache();
-
-    let raw_str = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let raw_str = run_json_generation_brace_balanced(eng, tok, &extract_prompt, 2048)?;
     let (new_recap, new_cards) = parse_recap_json(&raw_str, &session.recap_summary);
 
     for &idx in to_archive_idx {
         session.messages[idx].archived = true;
     }
-    session.recap_summary = new_recap;
-
-    let mut added = Vec::new();
-    for c in new_cards {
-        let norm_t = c.title.to_lowercase();
-        let dup = session.cards.iter().any(|ec| ec.title.to_lowercase() == norm_t);
-        if !dup {
-            added.push(c.clone());
-            session.cards.push(c);
-        }
-    }
+    let added = apply_chat_cards_upsert(session, new_recap, new_cards);
     session.recap_count += 1;
     session.updated_at = now_unix();
     let elapsed = t0.elapsed().as_secs_f64();
     println!(
-        "[RECAP] chat={} archived {} msgs -> +{} RAG cards in {:.2}s",
+        "[RECAP] chat={} archived {} msgs -> {} cards updated/added in {:.2}s",
         session.id, archive_count, added.len(), elapsed
     );
     Ok((archive_count, added, elapsed))
@@ -951,11 +1000,11 @@ fn handle_client(
     store: &ChatStore,
     wiki: &WikiStore,
     worlds: &WorldStore,
-    translator: &TranslatorClient,
     web_dist: &Path,
     default_thinking: bool,
     draft_k: usize,
 ) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
     reader.read_line(&mut req_line)?;
@@ -991,9 +1040,67 @@ fn handle_client(
         return Ok(());
     }
 
+    const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+    if content_len > MAX_HTTP_BODY {
+        return send_json(&mut stream, "413 Payload Too Large", r#"{"error":"payload exceeds 16 MB limit"}"#);
+    }
+
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         reader.read_exact(&mut body)?;
+    }
+
+    // --- 0. Mobile-Safe Image Uploads (/api/uploads) ---
+    if method == "POST" && path == "/api/uploads" {
+        if body.is_empty() || body.len() > 8 * 1024 * 1024 {
+            return send_json(&mut stream, "400 Bad Request", r#"{"error":"image must be 1 B .. 8 MB"}"#);
+        }
+        let Some(ext) = validate_image_magic(&body) else {
+            return send_json(&mut stream, "400 Bad Request", r#"{"error":"unsupported image format (use JPEG/PNG/WebP)"}"#);
+        };
+        let uploads_dir = Path::new("fq_uploads");
+        fs::create_dir_all(uploads_dir)?;
+        let ts = now_unix();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let img_id = format!("img-{}-{:08x}.{}", ts, nanos, ext);
+        fs::write(uploads_dir.join(&img_id), &body)?;
+        let payload = serde_json::json!({
+            "id": img_id,
+            "url": format!("/api/uploads/{}", img_id),
+        })
+        .to_string();
+        return send_json(&mut stream, "200 OK", &payload);
+    }
+
+    if method == "GET" {
+        if let Some(raw_id) = path.strip_prefix("/api/uploads/") {
+            let decoded = urlencoding::decode(raw_id).unwrap_or_else(|_| std::borrow::Cow::Borrowed(raw_id));
+            let clean = decoded.trim();
+            if clean.is_empty()
+                || clean.contains('/')
+                || clean.contains('\\')
+                || clean.contains("..")
+            {
+                return send_json(&mut stream, "400 Bad Request", r#"{"error":"invalid image id"}"#);
+            }
+            let file_path = Path::new("fq_uploads").join(clean);
+            if let Ok(bytes) = fs::read(&file_path) {
+                let mime = mime_for_path(&file_path);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: public, max-age=31536000\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                    mime,
+                    bytes.len()
+                );
+                stream.write_all(hdr.as_bytes())?;
+                stream.write_all(&bytes)?;
+                stream.flush()?;
+                return Ok(());
+            }
+            return send_json(&mut stream, "404 Not Found", r#"{"error":"image not found"}"#);
+        }
     }
 
     // --- 1. Hardware & Engine Telemetry ---
@@ -1128,7 +1235,8 @@ fn handle_client(
     if let Some(rest) = path.strip_prefix("/api/worlds/") {
         let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         if !segs.is_empty() {
-            let wid = segs[0];
+            let wid_cow = urlencoding::decode(segs[0]).unwrap_or_else(|_| std::borrow::Cow::Borrowed(segs[0]));
+            let wid = wid_cow.as_ref();
             if segs.len() == 1 && method == "GET" {
                 let w = worlds.load_or_create(wid, wid)?;
                 return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
@@ -1173,7 +1281,8 @@ fn handle_client(
                 return send_json(&mut stream, "200 OK", &serde_json::to_string(&w)?);
             }
             if segs.len() == 3 && segs[1] == "entries" {
-                let eid = segs[2];
+                let eid_cow = urlencoding::decode(segs[2]).unwrap_or_else(|_| std::borrow::Cow::Borrowed(segs[2]));
+                let eid = eid_cow.as_ref();
                 let mut w = worlds.load_or_create(wid, wid)?;
                 if method == "DELETE" {
                     w.entries.retain(|e| e.id != eid);
@@ -1234,7 +1343,6 @@ fn handle_client(
         if let Some(p) = req.min_p { session.min_p = p; changed = true; }
         if let Some(e) = req.reasoning_effort { session.reasoning_effort = e; changed = true; }
         if let Some(w) = req.web_mode { session.web_mode = w; changed = true; }
-        if let Some(tm) = req.translate_mode { session.translate_mode = tm; changed = true; }
         if let Some(wid) = req.world_id {
             session.world_id = if wid.trim().is_empty() { None } else { Some(wid.trim().to_string()) };
             changed = true;
@@ -1293,7 +1401,6 @@ fn handle_client(
             if let Some(p) = req.min_p { session.min_p = p; }
             if let Some(e) = req.reasoning_effort { session.reasoning_effort = e; }
             if let Some(w) = req.web_mode { session.web_mode = w; }
-            if let Some(tm) = req.translate_mode { session.translate_mode = tm; }
             if let Some(wid) = req.world_id {
                 session.world_id = if wid.trim().is_empty() { None } else { Some(wid.trim().to_string()) };
             }
@@ -1358,12 +1465,21 @@ fn handle_client(
         }
 
         if segs.len() == 3 && segs[1] == "messages" && method == "DELETE" {
-            let mid = segs[2];
+            let mid_cow = urlencoding::decode(segs[2]).unwrap_or_else(|_| std::borrow::Cow::Borrowed(segs[2]));
+            let mid = mid_cow.as_ref();
+            let truncate_after = full_path.contains("truncate=1");
             let mut session = store.load(chat_id)?;
-            let before = session.messages.len();
-            session.messages.retain(|m| m.id != mid);
-            if session.messages.len() == before {
-                return send_json(&mut stream, "404 Not Found", r#"{"error":"message not found"}"#);
+            if truncate_after {
+                let Some(idx) = session.messages.iter().position(|m| m.id == mid) else {
+                    return send_json(&mut stream, "404 Not Found", r#"{"error":"message not found"}"#);
+                };
+                session.messages.truncate(idx);
+            } else {
+                let before = session.messages.len();
+                session.messages.retain(|m| m.id != mid);
+                if session.messages.len() == before {
+                    return send_json(&mut stream, "404 Not Found", r#"{"error":"message not found"}"#);
+                }
             }
             eng.invalidate_prefix_cache();
             session.updated_at = now_unix();
@@ -1449,6 +1565,61 @@ fn handle_client(
             return send_json(&mut stream, "200 OK", &resp);
         }
 
+        if segs.len() == 2 && segs[1] == "chat-dream" && method == "POST" {
+            let t0 = Instant::now();
+            let mut session = store.load(chat_id)?;
+            let recent: Vec<ChatMsg> = session
+                .messages
+                .iter()
+                .rev()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if recent.is_empty() {
+                let active_tokens = estimate_active_tokens(&session, tok);
+                let resp = serde_json::json!({
+                    "session": session,
+                    "cards_updated": 0,
+                    "elapsed_sec": 0.0,
+                    "active_tokens": active_tokens,
+                    "max_ctx": eng.cfg.max_ctx,
+                })
+                .to_string();
+                return send_json(&mut stream, "200 OK", &resp);
+            }
+            let dream_prompt = build_chat_dream_prompt(
+                &session.system_prompt,
+                &session.recap_summary,
+                &session.cards,
+                &recent,
+            );
+            let raw_str = run_json_generation_brace_balanced(eng, tok, &dream_prompt, 1600)?;
+            let (new_recap, parsed_cards) = parse_recap_json(&raw_str, &session.recap_summary);
+            let touched = apply_chat_cards_upsert(&mut session, new_recap, parsed_cards);
+            session.updated_at = now_unix();
+            store.save(&session)?;
+            let elapsed = t0.elapsed().as_secs_f64();
+            println!(
+                "[CHAT-DREAM] chat={} updated {} cards in {:.2}s",
+                session.id,
+                touched.len(),
+                elapsed
+            );
+            let active_tokens = estimate_active_tokens(&session, tok);
+            let resp = serde_json::json!({
+                "session": session,
+                "cards_updated": touched.len(),
+                "elapsed_sec": (elapsed * 100.0).round() / 100.0,
+                "active_tokens": active_tokens,
+                "max_ctx": eng.cfg.max_ctx,
+            })
+            .to_string();
+            return send_json(&mut stream, "200 OK", &resp);
+        }
+
         if segs.len() == 2 && (segs[1] == "dream" || segs[1] == "micro-dream") && method == "POST" {
             let is_micro = segs[1] == "micro-dream";
             let t0 = Instant::now();
@@ -1466,63 +1637,16 @@ fn handle_client(
             let take_n = if is_micro { 2 } else { 12 };
             let recent: Vec<ChatMsg> = session.messages.iter().rev().take(take_n).cloned().collect::<Vec<_>>().into_iter().rev().collect();
             let user_body = if is_micro {
-                build_micro_dream_prompt(&world, &session.system_prompt, &recent, session.translate_mode)
+                build_micro_dream_prompt(&world, &session.system_prompt, &recent)
             } else {
-                build_dreaming_prompt(&world, &session.system_prompt, &recent, session.translate_mode)
+                build_dreaming_prompt(&world, &session.system_prompt, &recent)
             };
             let dream_prompt = format!(
                 "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think></think>\n{{",
                 user_body
             );
-            let prompt_ids = tok.encode(&dream_prompt, false);
-            let max_ctx = eng.cfg.max_ctx;
             let gen_cap: usize = if is_micro { 768 } else { 1400 };
-            let trimmed_ids = if prompt_ids.len() + gen_cap + 64 > max_ctx {
-                &prompt_ids[prompt_ids.len().saturating_sub(max_ctx - gen_cap - 64)..]
-            } else {
-                &prompt_ids[..]
-            };
-            eng.invalidate_prefix_cache();
-            let (mut next_tok, _) = eng.prefill_cached(trimmed_ids, None)?;
-            let mut pos = trimmed_ids.len();
-            let mut raw_bytes: Vec<u8> = vec![b'{'];
-            let mut brace_depth: i32 = 1;
-            let mut in_str = false;
-            let mut esc = false;
-            for _ in 0..gen_cap {
-                if next_tok == tok.eos_id || next_tok == tok.im_end_id || next_tok == tok.pad_id {
-                    break;
-                }
-                let piece = tok.decode_token_bytes(next_tok);
-                for &b in &piece {
-                    if in_str {
-                        if esc {
-                            esc = false;
-                        } else if b == b'\\' {
-                            esc = true;
-                        } else if b == b'"' {
-                            in_str = false;
-                        }
-                    } else if b == b'"' {
-                        in_str = true;
-                    } else if b == b'{' {
-                        brace_depth += 1;
-                    } else if b == b'}' {
-                        brace_depth -= 1;
-                    }
-                }
-                raw_bytes.extend_from_slice(&piece);
-                if brace_depth <= 0 {
-                    break;
-                }
-                if pos + 1 >= max_ctx {
-                    break;
-                }
-                next_tok = eng.forward_doorbell_b1(next_tok, pos, 0.2, 5, 0.35);
-                pos += 1;
-            }
-            eng.invalidate_prefix_cache();
-            let raw_str = String::from_utf8_lossy(&raw_bytes).into_owned();
+            let raw_str = run_json_generation_brace_balanced(eng, tok, &dream_prompt, gen_cap)?;
             let (entries_updated, events_added) = match apply_dreaming_json(&mut world, &raw_str) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1552,37 +1676,55 @@ fn handle_client(
             let top_k = req.top_k.unwrap_or(session.top_k);
             let min_p = req.min_p.unwrap_or(session.min_p);
             let web_mode_str = req.web_mode.as_deref().unwrap_or(&session.web_mode).to_string();
-            let translate_mode = req.translate_mode.unwrap_or(session.translate_mode);
             session.temperature = temp;
             session.top_k = top_k;
             session.min_p = min_p;
             session.reasoning_effort = effort.to_string();
             session.web_mode = web_mode_str;
-            session.translate_mode = translate_mode;
 
             let ts = now_unix();
-            let user_msg = ChatMsg {
-                id: format!("msg-u-{}-{}", ts, session.messages.len()),
-                role: "user".to_string(),
-                content: req.content.clone(),
-                reasoning: String::new(),
-                archived: false,
-                tok_s: 0.0,
-                gen_tokens: 0,
-                think_ms: 0,
-                rag_cards: Vec::new(),
-                original_en: String::new(),
-                timestamp: ts,
-            };
-            if session.messages.is_empty() && session.title == "NEW SESSION" {
-                let t: String = req.content.trim().chars().take(42).collect();
-                if !t.is_empty() {
-                    session.title = t;
+            let (effective_content, effective_images) = if req.regenerate {
+                match session.messages.last() {
+                    Some(last_u) if last_u.role == "user" => {
+                        (last_u.content.clone(), last_u.images.clone())
+                    }
+                    _ => {
+                        return send_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"error":"regenerate requires the last message to be a user message"}"#,
+                        );
+                    }
                 }
-            }
-            session.messages.push(user_msg.clone());
-            session.updated_at = ts;
-            store.save(&session)?;
+            } else {
+                let user_msg = ChatMsg {
+                    id: format!("msg-u-{}-{}", ts, session.messages.len()),
+                    role: "user".to_string(),
+                    content: req.content.clone(),
+                    reasoning: String::new(),
+                    archived: false,
+                    tok_s: 0.0,
+                    gen_tokens: 0,
+                    think_ms: 0,
+                    rag_cards: Vec::new(),
+                    images: req.images.clone(),
+                    timestamp: ts,
+                };
+                if session.messages.is_empty() && session.title == "NEW SESSION" {
+                    let t: String = if req.content.trim().is_empty() && !req.images.is_empty() {
+                        "Фото".to_string()
+                    } else {
+                        req.content.trim().chars().take(42).collect()
+                    };
+                    if !t.is_empty() {
+                        session.title = t;
+                    }
+                }
+                session.messages.push(user_msg);
+                session.updated_at = ts;
+                store.save(&session)?;
+                (req.content.clone(), req.images.clone())
+            };
 
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
             stream.write_all(hdr.as_bytes())?;
@@ -1620,7 +1762,7 @@ fn handle_client(
                 }
             }
 
-            let retrieved = retrieve_relevant_cards(&session.cards, &req.content, 6);
+            let retrieved = retrieve_relevant_cards(&session.cards, &effective_content, 6);
             let activated: Vec<ActivatedCard> = retrieved
                 .iter()
                 .map(|(c, pct)| ActivatedCard {
@@ -1645,14 +1787,13 @@ fn handle_client(
                 session.world_id = Some(wid);
                 store.save(&session)?;
             }
-            let use_translate = translate_mode && translator.is_available();
 
             // Strict isolation: RP chats NEVER pull global fq_wiki/ (Punch, personal notes);
             // instead they use their own isolated Living Lorebook + Scene HUD + Verbatim Archive!
             let wiki_block = if is_rp_or_world {
                 if let Some(ref wid) = session.world_id {
                     if let Ok(world) = worlds.load_or_create(wid, &session.title) {
-                        build_world_system_block(&world, &session.messages, &req.content, 8)
+                        build_world_system_block(&world, &session.messages, &effective_content, 8)
                     } else {
                         String::new()
                     }
@@ -1660,24 +1801,18 @@ fn handle_client(
                     String::new()
                 }
             } else {
-                wiki.build_wiki_system_block(&req.content, 3)
+                wiki.build_wiki_system_block(&effective_content, 3)
             };
 
             let mut prompt_session = session.clone();
-            if use_translate {
-                for m in &mut prompt_session.messages {
-                    if m.role == "assistant" && !m.original_en.is_empty() {
-                        m.content = m.original_en.clone();
-                    } else if m.role == "user" {
-                        m.content.push_str("\n\n[Respond strictly in natural, idiomatic English.]");
-                    }
+            if !effective_images.is_empty() {
+                if let Some(last_u) = prompt_session.messages.last_mut() {
+                    last_u.content.push_str(&format!(
+                        "\n\n[Система: пользователь прикрепил {} изображ. ({}), но файл mmproj-Qwen4-35B-A3B.gguf ещё не загружен на диске — честно сообщи об этом, если требуется анализ самой картинки.]",
+                        effective_images.len(),
+                        effective_images.join(", ")
+                    ));
                 }
-                if !prompt_session.system_prompt.is_empty() {
-                    prompt_session.system_prompt.push('\n');
-                }
-                prompt_session.system_prompt.push_str(
-                    "Always think and respond strictly in clear, natural, idiomatic English, even when the user writes in Russian.",
-                );
             }
             if effort == "rp" {
                 let recent_asst: Vec<&str> = prompt_session
@@ -1692,7 +1827,7 @@ fn handle_client(
                 if !prompt_session.system_prompt.is_empty() {
                     prompt_session.system_prompt.push_str("\n\n");
                 }
-                prompt_session.system_prompt.push_str(&rp_system_instructions(use_translate));
+                prompt_session.system_prompt.push_str(&rp_system_instructions());
                 if !slop_rem.is_empty() {
                     prompt_session.system_prompt.push('\n');
                     prompt_session.system_prompt.push_str(&slop_rem);
@@ -1724,7 +1859,7 @@ fn handle_client(
                     hist_ctx.push_str(&format!("{}: {}\n\n", m.role.to_uppercase(), m.content.trim()));
                 }
 
-                let phase = detect_sherlock_phase(&session.messages[..session.messages.len().saturating_sub(1)], &req.content);
+                let phase = detect_sherlock_phase(&session.messages[..session.messages.len().saturating_sub(1)], &effective_content);
                 let mut full_trace = String::new();
                 let mut full_content = String::new();
                 let mut gen_total = 0usize;
@@ -1734,7 +1869,7 @@ fn handle_client(
                 match phase {
                     SherlockPhase::Analysis => {
                         emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock [1/4]: Факты и пробелы");
-                        let (s1, u1) = prompt_analysis_facts(&hist_ctx, &req.content);
+                        let (s1, u1) = prompt_analysis_facts(&hist_ctx, &effective_content);
                         let facts = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s1, &u1, 0.25, top_k, min_p, 1536, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
                         full_trace.push_str(&facts);
 
@@ -1745,7 +1880,7 @@ fn handle_client(
                                 let _ = send_sse_event(&mut stream, "delta", &serde_json::json!({ "content": questions }).to_string());
                             } else {
                                 emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock [2/4]: Спектр гипотез");
-                                let (s2, u2) = prompt_analysis_hypotheses(&facts, &req.content);
+                                let (s2, u2) = prompt_analysis_hypotheses(&facts, &effective_content);
                                 let hyps = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s2, &u2, 0.75, top_k, min_p, 2048, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
                                 full_trace.push_str(&hyps);
 
@@ -1757,7 +1892,7 @@ fn handle_client(
 
                                     if !aborted {
                                         let _ = send_sse_event(&mut stream, "thought_done", &serde_json::json!({ "think_ms": t_sh.elapsed().as_millis() as u64 }).to_string());
-                                        let (s4, u4) = prompt_analysis_final(&facts, &fals, &req.content);
+                                        let (s4, u4) = prompt_analysis_final(&facts, &fals, &effective_content);
                                         full_content = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s4, &u4, 0.45, top_k, min_p, 3072, true, &mut gen_total, &mut decode_secs, &mut aborted)?;
                                     }
                                 }
@@ -1766,7 +1901,7 @@ fn handle_client(
                     }
                     SherlockPhase::Planning => {
                         emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock План [1/4]: Макро от обратного");
-                        let (s1, u1) = prompt_plan_macro(&hist_ctx, &req.content);
+                        let (s1, u1) = prompt_plan_macro(&hist_ctx, &effective_content);
                         let macro_out = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s1, &u1, 0.30, top_k, min_p, 2048, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
                         full_trace.push_str(&macro_out);
 
@@ -1777,7 +1912,7 @@ fn handle_client(
                                 let _ = send_sse_event(&mut stream, "delta", &serde_json::json!({ "content": questions }).to_string());
                             } else {
                             emit_sherlock_header(&mut stream, &mut full_trace, "Sherlock План [2/4]: Тактика и контрходы");
-                            let (s2, u2) = prompt_plan_tactics(&macro_out, &req.content);
+                            let (s2, u2) = prompt_plan_tactics(&macro_out, &effective_content);
                             let tactics_out = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s2, &u2, 0.50, top_k, min_p, 2560, false, &mut gen_total, &mut decode_secs, &mut aborted)?;
                             full_trace.push_str(&tactics_out);
 
@@ -1789,7 +1924,7 @@ fn handle_client(
 
                                 if !aborted {
                                     let _ = send_sse_event(&mut stream, "thought_done", &serde_json::json!({ "think_ms": t_sh.elapsed().as_millis() as u64 }).to_string());
-                                    let (s4, u4) = prompt_plan_final(&macro_out, &red_out, &req.content);
+                                    let (s4, u4) = prompt_plan_final(&macro_out, &red_out, &effective_content);
                                     full_content = run_sherlock_stage(&mut stream, eng, mtp_head.as_deref_mut(), tok, draft_k, &s4, &u4, 0.35, top_k, min_p, 4096, true, &mut gen_total, &mut decode_secs, &mut aborted)?;
                                 }
                             }
@@ -1832,47 +1967,17 @@ fn handle_client(
 
                 let final_tok_s = gen_total as f64 / decode_secs.max(1e-4);
                 let hit_pct = eng.expert_cache.as_ref().map_or(0.0, |c| c.hit_rate_pct());
-                let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
-                    let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
-                    let res = if eng.suspend_expert_cache_vram().is_ok() {
-                        let mut free_b = 0usize;
-                        let mut total_b = 0usize;
-                        unsafe { fg_cuda_mem_info(&mut free_b, &mut total_b) };
-                        let free_mb = free_b / (1024 * 1024);
-                        let r = translator.translate_en_to_ru_stream(&full_content, free_mb, |ru_so_far| {
-                            let _ = send_sse_event(
-                                &mut stream,
-                                "translate_chunk",
-                                &serde_json::json!({ "content": ru_so_far }).to_string(),
-                            );
-                        });
-                        translator.stop();
-                        let _ = eng.resume_expert_cache_vram();
-                        r
-                    } else {
-                        Err(anyhow::anyhow!("Failed to suspend VRAM cache"))
-                    };
-                    match res {
-                        Ok(ru) => (ru, full_content),
-                        Err(e) => {
-                            eprintln!("[translator] EN->RU failed: {}", e);
-                            (full_content, String::new())
-                        }
-                    }
-                } else {
-                    (full_content, String::new())
-                };
                 let asst_msg = ChatMsg {
                     id: format!("msg-a-{}-{}", now_unix(), session.messages.len()),
                     role: "assistant".to_string(),
-                    content: final_content,
+                    content: full_content,
                     reasoning: saved_reasoning,
                     archived: false,
                     tok_s: (final_tok_s * 10.0).round() / 10.0,
                     gen_tokens: gen_total,
                     think_ms: t_sh.elapsed().as_millis() as u64,
                     rag_cards: activated,
-                    original_en: final_en,
+                    images: Vec::new(),
                     timestamp: now_unix(),
                 };
                 session.messages.push(asst_msg.clone());
@@ -1960,11 +2065,14 @@ fn handle_client(
                 }
 
                 let mut utf8_buf: Vec<u8> = Vec::new();
+                let mut answer_toks: Vec<i32> = Vec::new();
+                let mut answer_tok_lens: Vec<usize> = Vec::new();
                 let mut round_raw_content = String::new();
                 let mut round_clean_content = String::new();
                 let mut round_reasoning = String::new();
                 let mut in_thought = thinking;
                 let mut in_tool_call = false;
+                let mut repeat_tripped = false;
                 let mut trim_leading_newlines = true;
                 let mut think_start: Option<Instant> = if thinking { Some(Instant::now()) } else { None };
                 let think_budget = think_budget_for_effort(effort, max_gen);
@@ -2056,6 +2164,24 @@ fn handle_client(
                                     round_raw_content.push_str(&emit);
                                     round_clean_content.push_str(&emit);
                                     full_content.push_str(&emit);
+                                    answer_toks.push(tid);
+                                    answer_tok_lens.push(emit.len());
+                                    if detect_verbatim_repeat(&answer_toks, 36).is_some() {
+                                        // Trim the duplicated 36-token suffix from saved content and stop cleanly
+                                        let dup_bytes: usize = answer_tok_lens
+                                            .iter()
+                                            .rev()
+                                            .take(36)
+                                            .sum();
+                                        let keep = full_content.len().saturating_sub(dup_bytes);
+                                        if full_content.is_char_boundary(keep) {
+                                            full_content.truncate(keep);
+                                            full_content = full_content.trim_end().to_string();
+                                        }
+                                        repeat_tripped = true;
+                                        eprintln!("[FQ-CHAT] Verbatim 36-token repeat detected -> stopped & trimmed cleanly");
+                                        return false;
+                                    }
                                 }
                                 let elapsed_s = (decode_secs + t_round_dec.elapsed().as_secs_f64()).max(1e-4);
                                 let cur_tok_s = total_gen as f64 / elapsed_s;
@@ -2085,7 +2211,7 @@ fn handle_client(
                 if let Some(ts0) = think_start.take() {
                     think_ms += ts0.elapsed().as_millis() as u64;
                 }
-                if aborted || web_mode == WebMode::Off || round == 5 {
+                if aborted || repeat_tripped || web_mode == WebMode::Off || round == 5 {
                     break;
                 }
 
@@ -2185,48 +2311,17 @@ fn handle_client(
             let final_tok_s = gen_count_total as f64 / dec_s;
             let hit_pct = eng.expert_cache.as_ref().map_or(0.0, |c| c.hit_rate_pct());
 
-            let (final_content, final_en) = if use_translate && !full_content.trim().is_empty() {
-                let _ = send_sse_event(&mut stream, "translate_status", r#"{"stage":"en_to_ru"}"#);
-                let res = if eng.suspend_expert_cache_vram().is_ok() {
-                    let mut free_b = 0usize;
-                    let mut total_b = 0usize;
-                    unsafe { fg_cuda_mem_info(&mut free_b, &mut total_b) };
-                    let free_mb = free_b / (1024 * 1024);
-                    let r = translator.translate_en_to_ru_stream(&full_content, free_mb, |ru_so_far| {
-                        let _ = send_sse_event(
-                            &mut stream,
-                            "translate_chunk",
-                            &serde_json::json!({ "content": ru_so_far }).to_string(),
-                        );
-                    });
-                    translator.stop();
-                    let _ = eng.resume_expert_cache_vram();
-                    r
-                } else {
-                    Err(anyhow::anyhow!("Failed to suspend VRAM cache"))
-                };
-                match res {
-                    Ok(ru) => (ru, full_content),
-                    Err(e) => {
-                        eprintln!("[translator] EN->RU failed: {}", e);
-                        (full_content, String::new())
-                    }
-                }
-            } else {
-                (full_content, String::new())
-            };
-
             let asst_msg = ChatMsg {
                 id: format!("msg-a-{}-{}", now_unix(), session.messages.len()),
                 role: "assistant".to_string(),
-                content: final_content,
+                content: full_content,
                 reasoning: full_reasoning,
                 archived: false,
                 tok_s: (final_tok_s * 10.0).round() / 10.0,
                 gen_tokens: gen_count_total,
                 think_ms,
                 rag_cards: activated,
-                original_en: final_en,
+                images: Vec::new(),
                 timestamp: now_unix(),
             };
             session.messages.push(asst_msg.clone());
@@ -2673,7 +2768,6 @@ pub fn run_http_server(
     let store = ChatStore::open("fq_chats")?;
     let wiki = WikiStore::open("fq_wiki")?;
     let worlds = WorldStore::open("fq_worlds")?;
-    let translator = TranslatorClient::new(".");
     let web_dist = PathBuf::from("web").join("dist");
     let bind_addr = format!("0.0.0.0:{}", port);
     let listener = TcpListener::bind(&bind_addr)?;
@@ -2703,7 +2797,6 @@ pub fn run_http_server(
                     &store,
                     &wiki,
                     &worlds,
-                    &translator,
                     &web_dist,
                     default_thinking,
                     draft_k,
@@ -2715,4 +2808,37 @@ pub fn run_http_server(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod server_guard_tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_verbatim_repeat_long_block() {
+        let block: Vec<i32> = (100..136).collect();
+        let mut seq = vec![1, 2, 3, 4, 5];
+        seq.extend_from_slice(&block);
+        seq.extend_from_slice(&[999, 998]);
+        seq.extend_from_slice(&block);
+        assert_eq!(detect_verbatim_repeat(&seq, 36), Some(seq.len() - 36));
+    }
+
+    #[test]
+    fn test_detect_verbatim_repeat_ignores_short_repeats() {
+        let mut seq = vec![1, 2, 3, 4, 5];
+        seq.extend_from_slice(&[10, 11, 12, 13, 14]);
+        seq.extend_from_slice(&[20, 21, 22, 23, 24]);
+        seq.extend_from_slice(&[10, 11, 12, 13, 14]);
+        assert_eq!(detect_verbatim_repeat(&seq, 36), None);
+        assert_eq!(detect_verbatim_repeat(&seq, 0), None);
+    }
+
+    #[test]
+    fn test_validate_image_magic() {
+        assert_eq!(validate_image_magic(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(validate_image_magic(&[0x89, 0x50, 0x4E, 0x47, 0x0D]), Some("png"));
+        assert_eq!(validate_image_magic(b"RIFF\x00\x00\x00\x00WEBPxxxx"), Some("webp"));
+        assert_eq!(validate_image_magic(b"not an image"), None);
+    }
 }

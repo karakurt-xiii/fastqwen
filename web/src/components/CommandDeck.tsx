@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { DownArrowIcon, SendArrowIcon, StopIcon, ThoughtIcon } from './Icons';
+import { CloseIcon, DownArrowIcon, ImageIcon, SendArrowIcon, StopIcon, ThoughtIcon } from './Icons';
 import type { ReasoningEffort, WebMode } from '../types';
+
+export interface AttachedImage {
+  id: string;
+  url: string;
+}
 
 interface CommandDeckProps {
   value: string;
@@ -15,8 +20,10 @@ interface CommandDeckProps {
   onChangeReasoningEffort: (e: ReasoningEffort) => void;
   webMode: WebMode;
   onChangeWebMode: (m: WebMode) => void;
-  translateMode: boolean;
-  onChangeTranslateMode: (v: boolean) => void;
+  attachedImages: AttachedImage[];
+  isUploadingImage?: boolean;
+  onAttachFiles: (files: FileList | File[]) => void;
+  onRemoveImage: (id: string) => void;
   directorNote: string;
   onChangeDirectorNote: (v: string) => void;
   torAvailable: boolean;
@@ -73,8 +80,10 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
   onChangeReasoningEffort,
   webMode,
   onChangeWebMode,
-  translateMode,
-  onChangeTranslateMode,
+  attachedImages,
+  isUploadingImage = false,
+  onAttachFiles,
+  onRemoveImage,
   directorNote,
   onChangeDirectorNote,
   torAvailable,
@@ -93,6 +102,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
   onJumpBottom,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const effortWrapRef = useRef<HTMLDivElement>(null);
   const webWrapRef = useRef<HTMLDivElement>(null);
   const tempWrapRef = useRef<HTMLDivElement>(null);
@@ -158,9 +168,25 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!isStreaming && !isRecapping && value.trim()) {
+      if (!isStreaming && !isRecapping && !isDreaming && (value.trim() || attachedImages.length > 0)) {
         onSend();
       }
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.startsWith('image/')) {
+        const f = items[i].getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      onAttachFiles(files);
     }
   };
 
@@ -214,6 +240,41 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
 
         {/* Main square composer box */}
         <div className="bg-[#171715] border border-white/[0.12] focus-within:border-white/30 transition-colors">
+          {attachedImages.length > 0 && (
+            <div className="px-3 pt-2.5 flex flex-wrap gap-2">
+              {attachedImages.map((img) => (
+                <div
+                  key={img.id}
+                  className="relative group border border-white/[0.14] bg-[#111110] w-14 h-14 overflow-hidden"
+                >
+                  <img src={img.url} alt="" className="w-full h-full object-cover block" />
+                  <button
+                    type="button"
+                    onClick={() => onRemoveImage(img.id)}
+                    title="Убрать фото"
+                    className="absolute top-0.5 right-0.5 w-5 h-5 bg-black/75 text-[#EAE7E1] hover:text-[#E04F26] flex items-center justify-center cursor-pointer"
+                  >
+                    <CloseIcon size={10} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                onAttachFiles(e.target.files);
+              }
+              e.target.value = '';
+            }}
+          />
+
           <div className="flex items-end gap-2 p-2">
             <textarea
               ref={textareaRef}
@@ -221,10 +282,11 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
               value={value}
               onChange={(e) => onChange(e.target.value)}
               onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
               disabled={isRecapping || isDreaming}
               placeholder={
                 isDreaming
-                  ? 'Сон: обновляю память мира и Fog of War…'
+                  ? 'Сон: обновляю память…'
                   : isRecapping
                     ? 'Сжимаю старые сообщения в карточки памяти…'
                     : 'Написать сообщение…'
@@ -244,7 +306,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={!value.trim() || isRecapping || isDreaming}
+                disabled={(!value.trim() && attachedImages.length === 0) || isRecapping || isDreaming || isUploadingImage}
                 onClick={onSend}
                 title="Отправить (Enter)"
                 className="w-10 h-10 shrink-0 flex items-center justify-center bg-[#EAE7E1] text-[#111110] hover:bg-white disabled:bg-[#232320] disabled:text-[#5C5953] transition-colors cursor-pointer disabled:cursor-not-allowed"
@@ -455,18 +517,20 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                 </AnimatePresence>
               </div>
 
-              {/* RU↔EN Literary Translator toggle */}
+              {/* Mobile-safe photo upload button */}
               <button
                 type="button"
-                onClick={() => onChangeTranslateMode(!translateMode)}
-                title="Локальный переводчик RU↔EN (0 MB VRAM): Qwen 4 думает и отвечает на чистом английском, затем ответ переводится на живой русский"
-                className={`inline-flex items-center gap-1 h-7 px-2 text-[11.5px] border transition-colors cursor-pointer select-none ${
-                  translateMode
+                disabled={isStreaming || isRecapping || isDreaming || isUploadingImage || attachedImages.length >= 4}
+                onClick={() => fileInputRef.current?.click()}
+                title="Прикрепить фото (сжимается на устройстве, Ctrl+V на ПК)"
+                className={`inline-flex items-center gap-1 h-7 px-2 text-[11.5px] border transition-colors cursor-pointer select-none disabled:opacity-45 ${
+                  attachedImages.length > 0
                     ? 'border-[#3FB950]/50 bg-[#152418] text-[#8CE99A]'
                     : 'border-transparent text-[#78746C] hover:text-[#BDB8AE]'
                 }`}
               >
-                <span className="font-mono text-[10.5px]">RU↔EN</span>
+                <ImageIcon size={12.5} />
+                <span>{isUploadingImage ? 'Сжатие…' : attachedImages.length > 0 ? `Фото (${attachedImages.length})` : 'Фото'}</span>
               </button>
 
               {reasoningEffort === 'rp' && (

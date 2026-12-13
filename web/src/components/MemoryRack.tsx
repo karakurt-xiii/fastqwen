@@ -58,11 +58,15 @@ interface MemoryRackProps {
   onToggleAutoDream?: (v: boolean) => void;
   onSelectWorld?: (worldId: string) => void;
   onCreateWorld?: (name: string) => void;
+  onDeleteWorld?: (worldId: string) => void;
   onSaveScene?: (scene: SceneHud) => void;
   onCreateWorldEntry?: (entry: { kind: string; name: string; triggers: string[]; pinned: boolean; compiled_truth: string }) => void;
   onPatchWorldEntry?: (entryId: string, patch: Partial<Pick<LoreEntry, 'kind' | 'name' | 'triggers' | 'pinned' | 'compiled_truth'>>) => void;
   onDeleteWorldEntry?: (entryId: string) => void;
   onTriggerDream?: () => void;
+  onTriggerChatDream?: () => void;
+  autoChatDream?: boolean;
+  onToggleAutoChatDream?: (v: boolean) => void;
   onClose: () => void;
 }
 
@@ -100,11 +104,15 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
   onToggleAutoDream,
   onSelectWorld,
   onCreateWorld,
+  onDeleteWorld,
   onSaveScene,
   onCreateWorldEntry,
   onPatchWorldEntry,
   onDeleteWorldEntry,
   onTriggerDream,
+  onTriggerChatDream,
+  autoChatDream = false,
+  onToggleAutoChatDream,
   onClose,
 }) => {
   const [tab, setTab] = useState<'memory' | 'world' | 'wiki'>(isRpMode ? 'world' : 'memory');
@@ -163,7 +171,8 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
   const unarchivedCount = session.messages.length - archivedCount;
   const thoughtsCount = session.messages.filter((m) => m.reasoning.trim().length > 0).length;
   const fillPct = Math.min(100, (activeTokens / Math.max(1, maxCtx)) * 100);
-  const canRecap = unarchivedCount >= 3 && !isRecapping && !isStreaming;
+  const canRecap = unarchivedCount >= 3 && !isRecapping && !isStreaming && !isDreaming;
+  const canChatDream = !isDraft && session.messages.length >= 2 && !isRecapping && !isStreaming && !isDreaming;
 
   const submitNewCard = (e: React.FormEvent) => {
     e.preventDefault();
@@ -266,6 +275,7 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
             onToggleAutoDream={onToggleAutoDream}
             onSelectWorld={(id) => onSelectWorld?.(id)}
             onCreateWorld={(name) => onCreateWorld?.(name)}
+            onDeleteWorld={onDeleteWorld}
             onSaveScene={(scene) => onSaveScene?.(scene)}
             onCreateEntry={(entry) => onCreateWorldEntry?.(entry)}
             onPatchEntry={(eid, patch) => onPatchWorldEntry?.(eid, patch)}
@@ -398,20 +408,52 @@ export const MemoryRack: React.FC<MemoryRackProps> = ({
             />
           </div>
 
-          <button
-            type="button"
-            disabled={!canRecap}
-            onClick={onTriggerRecap}
-            title={
-              unarchivedCount < 3
-                ? 'Нужно минимум 3 активных сообщения для сжатия'
-                : 'Сжать дальние сообщения в рекап и карточки памяти'
-            }
-            className="fg-sq-btn fg-sq-primary w-full py-2"
-          >
-            <RecapIcon size={14} />
-            <span>{isRecapping ? 'Сжимаю сообщения…' : 'Сжать в карточки сейчас'}</span>
-          </button>
+          <div className="space-y-2">
+            {onTriggerChatDream && (
+              <>
+                <button
+                  type="button"
+                  disabled={!canChatDream}
+                  onClick={onTriggerChatDream}
+                  title={
+                    session.messages.length < 2
+                      ? 'Нужно минимум 2 сообщения в чате для Сна'
+                      : 'Переварить диалог в пересказ и карточки памяти без архивации сообщений'
+                  }
+                  className="fg-sq-btn w-full py-2 border-[#E04F26]/40 bg-[#E04F26]/10 text-[#EAE7E1] hover:bg-[#E04F26]/20"
+                >
+                  <RecapIcon size={14} />
+                  <span>{isDreaming ? 'Сон: обновляю память…' : 'Сон: обновить память чата'}</span>
+                </button>
+                {onToggleAutoChatDream && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[#9A968E] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoChatDream}
+                      onChange={(e) => onToggleAutoChatDream(e.target.checked)}
+                      className="accent-[#E04F26]"
+                    />
+                    <span>Авто-сон после каждого ответа (обычный чат)</span>
+                  </label>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              disabled={!canRecap}
+              onClick={onTriggerRecap}
+              title={
+                unarchivedCount < 3
+                  ? 'Нужно минимум 3 активных сообщения для сжатия в архив'
+                  : 'Сжать дальние сообщения в архив, рекап и карточки памяти'
+              }
+              className="fg-sq-btn fg-sq-primary w-full py-2"
+            >
+              <RecapIcon size={14} />
+              <span>{isRecapping ? 'Сжимаю сообщения…' : 'Сжать в карточки сейчас'}</span>
+            </button>
+          </div>
 
           {thoughtsCount > 0 && (
             <button

@@ -83,10 +83,37 @@ fn is_stopword(w: &str) -> bool {
             | "нас" | "мне" | "меня" | "тебе" | "тебя" | "себя" | "себе" | "свой" | "свою" | "свои"
             | "который" | "которая" | "которое" | "которые" | "может" | "можно" | "надо" | "нужно"
             | "после" | "перед" | "через" | "между" | "теперь" | "сейчас" | "всегда" | "никогда"
+            | "такой" | "такая" | "такое" | "такие" | "расскажи" | "объясни" | "скажи" | "знаешь"
+            | "помнишь" | "помоги" | "напиши" | "сделай" | "давай" | "хочу" | "нужен" | "нужна"
+            | "подскажи" | "какой" | "какая" | "какое" | "какие" | "почему" | "зачем" | "откуда"
             | "the" | "and" | "for" | "that" | "this" | "with" | "from" | "are" | "was" | "were"
             | "have" | "has" | "had" | "not" | "but" | "you" | "your" | "about" | "into" | "just"
             | "like" | "what" | "when" | "where" | "which" | "who" | "how" | "why" | "can" | "will"
+            | "tell" | "explain" | "please" | "show" | "give" | "know"
     )
+}
+
+fn extract_heading_and_bold_tokens(content: &str) -> Vec<String> {
+    let mut raw = String::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            raw.push_str(t.trim_start_matches('#'));
+            raw.push(' ');
+        }
+        let mut rest = t;
+        while let Some(s) = rest.find("**") {
+            let after = &rest[s + 2..];
+            if let Some(e) = after.find("**") {
+                raw.push_str(&after[..e]);
+                raw.push(' ');
+                rest = &after[e + 2..];
+            } else {
+                break;
+            }
+        }
+    }
+    tokenize(&raw)
 }
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -343,9 +370,12 @@ impl WikiStore {
             };
             let slug_tokens: Vec<String> = tokenize(&page.slug);
             let title_tokens: Vec<String> = tokenize(&page.title);
+            let heading_tokens: Vec<String> = extract_heading_and_bold_tokens(&page.content);
             let content_tokens: Vec<String> = tokenize(&page.content);
             let mut score: u32 = 0;
             let mut title_or_slug_hit = false;
+            let mut heading_hit = false;
+            let mut max_body_hits: usize = 0;
             let mut distinct_hits: u32 = 0;
             for qt in &qtokens {
                 let mut matched_this = false;
@@ -359,16 +389,27 @@ impl WikiStore {
                     title_or_slug_hit = true;
                     matched_this = true;
                 }
+                if heading_tokens.iter().any(|t| token_matches(t, qt)) {
+                    score += 3;
+                    heading_hit = true;
+                    matched_this = true;
+                }
                 let hits = content_tokens.iter().filter(|t| token_matches(t, qt)).count();
                 if hits > 0 {
                     score += hits.min(3) as u32;
+                    if hits > max_body_hits {
+                        max_body_hits = hits;
+                    }
                     matched_this = true;
                 }
                 if matched_this {
                     distinct_hits += 1;
                 }
             }
-            if title_or_slug_hit || (distinct_hits >= 3 && score >= 8) {
+            let admitted = title_or_slug_hit
+                || (distinct_hits >= 2 && score >= 4)
+                || (distinct_hits == 1 && qtokens.len() <= 2 && (heading_hit || max_body_hits >= 2));
+            if admitted {
                 scored.push((page, score));
             }
         }
@@ -579,6 +620,32 @@ mod tests {
         assert!(block.contains("rust-ownership"));
         assert!(block.len() <= BLOCK_MAX);
         assert_eq!(store.build_wiki_system_block("zzz qqq", 5), "");
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_retrieve_mentalist_short_query() -> Result<()> {
+        let (store, dir) = temp_store();
+        store.write_page(
+            "mentalist/the-mentalist",
+            "# Менталист\n\n## Персонажи\n**Патрик Джейн** — бывший медиум, консультант КБР.\n**Красный Джон** — серийный убийца (шериф Томас МакАллистер).\n**Тереза Лисбон** — старший агент КБР.\n",
+            "t",
+        )?;
+
+        let hits1 = store.retrieve_relevant_pages("кто такой патрик джейн", 3);
+        assert_eq!(hits1.len(), 1);
+        assert_eq!(hits1[0].0.slug, "mentalist/the-mentalist");
+
+        let hits2 = store.retrieve_relevant_pages("красный джон", 3);
+        assert_eq!(hits2.len(), 1);
+
+        let hits3 = store.retrieve_relevant_pages("кто такая лисбон", 3);
+        assert_eq!(hits3.len(), 1);
+
+        let noise = store.retrieve_relevant_pages("напиши сортировку на rust", 3);
+        assert!(noise.is_empty());
 
         fs::remove_dir_all(&dir)?;
         Ok(())

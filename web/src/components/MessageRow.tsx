@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import type { ActivatedCard, ChatMsg, ToolActivity } from '../types';
 import { ChromaticMarkdown } from './ChromaticMarkdown';
-import { CheckIcon, CopyIcon, MemoryIcon, TrashIcon } from './Icons';
+import { CheckIcon, CloseIcon, CopyIcon, MemoryIcon, RegenerateIcon, TrashIcon } from './Icons';
 import { NeuralTrace } from './NeuralTrace';
 
 interface MessageRowProps {
@@ -9,10 +9,11 @@ interface MessageRowProps {
   index: number;
   disabled?: boolean;
   isLastAssistant?: boolean;
+  isOrphanLastUser?: boolean;
   onClickRagBadge?: () => void;
   onDeleteMessage?: (msgId: string) => void;
   onDeleteThought?: (msgId: string) => void;
-  onRegenerate?: () => void;
+  onRegenerate?: (msgId: string) => void;
 }
 
 export const MessageRow: React.FC<MessageRowProps> = React.memo(
@@ -20,15 +21,16 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
     msg,
     disabled = false,
     isLastAssistant = false,
+    isOrphanLastUser = false,
     onClickRagBadge,
     onDeleteMessage,
     onDeleteThought,
     onRegenerate,
   }) => {
     const [copied, setCopied] = useState(false);
-    const [showEn, setShowEn] = useState(false);
+    const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
     const isUser = msg.role === 'user';
-    const displayContent = showEn && msg.original_en ? msg.original_en : msg.content;
+    const displayContent = msg.content;
 
     const copyContent = () => {
       const fallbackCopy = () => {
@@ -58,36 +60,87 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
     };
 
     if (isUser) {
+      const imgs = msg.images ?? [];
       return (
         <div
           className={`group flex flex-col items-end ${
             msg.archived ? 'opacity-45 hover:opacity-85 transition-opacity' : ''
           }`}
         >
-          <div className="max-w-[82%] sm:max-w-[74%] bg-[#1B1B18] border border-white/[0.09] px-4 py-3 text-[15px] leading-[1.65] text-[#F1EEE8] whitespace-pre-wrap break-words">
-            {msg.content}
-          </div>
-          {isLastAssistant && onRegenerate && !disabled && (
-            <button
-              type="button"
-              onClick={onRegenerate}
-              title="Переиграть последний ответ ИИ заново"
-              className="inline-flex items-center gap-1 hover:text-[#EAE7E1] transition-colors cursor-pointer"
-            >
-              <span>↻ Переиграть</span>
-            </button>
+          {imgs.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap justify-end gap-1.5 max-w-[82%] sm:max-w-[74%]">
+              {imgs.map((imgId) => {
+                const url = `/api/uploads/${encodeURIComponent(imgId)}`;
+                return (
+                  <button
+                    key={imgId}
+                    type="button"
+                    onClick={() => setLightboxUrl(url)}
+                    className="block border border-white/[0.14] bg-[#161614] overflow-hidden cursor-pointer hover:border-white/35 transition-colors"
+                  >
+                    <img
+                      src={url}
+                      alt="Вложение"
+                      loading="lazy"
+                      className="max-h-[160px] max-w-[200px] object-cover block"
+                    />
+                  </button>
+                );
+              })}
+            </div>
           )}
 
-          {onDeleteMessage && !disabled && (
-            <button
-              type="button"
-              onClick={() => onDeleteMessage(msg.id)}
-              title="Удалить сообщение из контекста"
-              className="mt-1 opacity-85 md:opacity-0 md:group-hover:opacity-100 inline-flex items-center gap-1 py-1 px-1.5 text-[11px] text-[#66635C] hover:text-[#E04F26] active:text-[#E04F26] transition-all cursor-pointer select-none"
+          {msg.content && (
+            <div className="max-w-[82%] sm:max-w-[74%] bg-[#1B1B18] border border-white/[0.09] px-4 py-3 text-[15px] leading-[1.65] text-[#F1EEE8] whitespace-pre-wrap break-words">
+              {msg.content}
+            </div>
+          )}
+
+          <div className="mt-1 flex items-center gap-2 select-none">
+            {isOrphanLastUser && onRegenerate && !disabled && (
+              <button
+                type="button"
+                onClick={() => onRegenerate(msg.id)}
+                title="Повторить генерацию ответа на это сообщение"
+                className="inline-flex items-center gap-1 py-1 px-1.5 text-[11px] text-[#BDB8AE] hover:text-[#EAE7E1] active:text-white transition-colors cursor-pointer"
+              >
+                <RegenerateIcon size={11.5} />
+                <span>Регенерировать</span>
+              </button>
+            )}
+
+            {onDeleteMessage && !disabled && (
+              <button
+                type="button"
+                onClick={() => onDeleteMessage(msg.id)}
+                title="Удалить сообщение из контекста"
+                className="opacity-85 md:opacity-0 md:group-hover:opacity-100 inline-flex items-center gap-1 py-1 px-1.5 text-[11px] text-[#66635C] hover:text-[#E04F26] active:text-[#E04F26] transition-all cursor-pointer"
+              >
+                <TrashIcon size={11} />
+                <span>Удалить</span>
+              </button>
+            )}
+          </div>
+
+          {lightboxUrl && (
+            <div
+              onClick={() => setLightboxUrl(null)}
+              className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
             >
-              <TrashIcon size={11} />
-              <span>Удалить</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => setLightboxUrl(null)}
+                className="absolute top-4 right-4 p-2 bg-[#1B1B18] border border-white/20 text-[#EAE7E1] cursor-pointer"
+              >
+                <CloseIcon size={16} />
+              </button>
+              <img
+                src={lightboxUrl}
+                alt="Просмотр"
+                onClick={(e) => e.stopPropagation()}
+                className="max-w-[95vw] max-h-[90vh] object-contain border border-white/15"
+              />
+            </div>
           )}
         </div>
       );
@@ -123,29 +176,23 @@ export const MessageRow: React.FC<MessageRowProps> = React.memo(
             <span>{copied ? 'Скопировано' : 'Копировать'}</span>
           </button>
 
-          {msg.original_en && (
+          {onRegenerate && !disabled && (
             <button
               type="button"
-              onClick={() => setShowEn((v) => !v)}
-              title="Переключить между русским переводом и оригиналом Qwen 4 на английском"
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 border text-[10.5px] font-mono transition-colors cursor-pointer ${
-                showEn
-                  ? 'border-[#3FB950]/50 text-[#3FB950] bg-[#3FB950]/10'
-                  : 'border-white/[0.12] text-[#9A968E] hover:text-[#EAE7E1]'
+              onClick={() => onRegenerate(msg.id)}
+              title={
+                isLastAssistant
+                  ? 'Сгенерировать ответ ИИ заново'
+                  : 'Перегенерировать этот ответ (сообщения ниже будут удалены)'
+              }
+              className={`inline-flex items-center gap-1.5 py-1 px-1.5 transition-colors cursor-pointer ${
+                isLastAssistant
+                  ? 'text-[#BDB8AE] hover:text-white active:text-white'
+                  : 'hover:text-[#EAE7E1] active:text-white'
               }`}
             >
-              <span>{showEn ? 'RU' : 'EN'}</span>
-            </button>
-          )}
-
-          {isLastAssistant && onRegenerate && !disabled && (
-            <button
-              type="button"
-              onClick={onRegenerate}
-              title="Переиграть последний ответ ИИ заново"
-              className="inline-flex items-center gap-1 hover:text-[#EAE7E1] transition-colors cursor-pointer"
-            >
-              <span>↻ Переиграть</span>
+              <RegenerateIcon size={12} />
+              <span>Регенерировать</span>
             </button>
           )}
 

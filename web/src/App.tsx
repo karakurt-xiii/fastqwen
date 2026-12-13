@@ -3,11 +3,12 @@ import { AnimatePresence, motion } from 'framer-motion';
 import Lenis from 'lenis';
 import { api } from './api';
 import { ChatSidebar } from './components/ChatSidebar';
-import { CommandDeck } from './components/CommandDeck';
+import { CommandDeck, type AttachedImage } from './components/CommandDeck';
 import { FgMarkIcon } from './components/Icons';
 import { MemoryRack } from './components/MemoryRack';
 import { MessageRow, StreamingMessageRow } from './components/MessageRow';
 import { TelemetryBar } from './components/TelemetryBar';
+import { clearMobileDraft, compressImageFile, loadMobileDraft, saveMobileDraft } from './utils/image';
 import type {
   ActivatedCard,
   ChatSession,
@@ -48,12 +49,14 @@ export function App() {
   const [input, setInput] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('high');
   const [webMode, setWebMode] = useState<WebMode>('fast');
-  const [translateMode, setTranslateMode] = useState(false);
+  const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([]);
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [directorNote, setDirectorNote] = useState('');
   const [worlds, setWorlds] = useState<WorldSummary[]>([]);
   const [world, setWorld] = useState<WorldState | null>(null);
   const [isDreaming, setIsDreaming] = useState(false);
   const [autoDream, setAutoDream] = useState(true);
+  const [autoChatDream, setAutoChatDream] = useState(false);
   const [torAvailable, setTorAvailable] = useState(false);
   const [temperature, setTemperature] = useState(0.85);
   const [topK, setTopK] = useState(5);
@@ -187,9 +190,21 @@ export function App() {
         if (!mounted) return;
         setChats(list);
 
+        const draft = loadMobileDraft();
+        if (draft?.input) {
+          setInput(draft.input);
+        }
+
         const nonEmpty = list.filter((c) => c.message_count > 0 || c.card_count > 0);
-        if (nonEmpty.length > 0) {
-          const loaded = await api.getChat(nonEmpty[0].id);
+        const preferredChatId =
+          draft?.chatId && list.some((c) => c.id === draft.chatId)
+            ? draft.chatId
+            : nonEmpty.length > 0
+              ? nonEmpty[0].id
+              : null;
+
+        if (preferredChatId) {
+          const loaded = await api.getChat(preferredChatId);
           if (!mounted) return;
           setSession(loaded.session);
           setActiveTokens(loaded.active_tokens);
@@ -199,11 +214,9 @@ export function App() {
           if (typeof loaded.session.min_p === 'number') setMinP(loaded.session.min_p);
           if (loaded.session.reasoning_effort) setReasoningEffort(loaded.session.reasoning_effort);
           if (loaded.session.web_mode) setWebMode(loaded.session.web_mode);
-          setTranslateMode(Boolean(loaded.session.translate_mode));
           const lastAsst = [...loaded.session.messages].reverse().find((m) => m.role === 'assistant');
           setActivatedCards(lastAsst?.rag_cards ?? []);
         } else {
-          // Stay in clean local draft — don't create an empty file until first message!
           setSession(null);
           setActiveTokens(0);
           setActivatedCards([]);
@@ -218,9 +231,13 @@ export function App() {
     };
   }, [showToast]);
 
+  useEffect(() => {
+    saveMobileDraft(session?.id ?? null, input);
+  }, [session?.id, input]);
+
   const handleSelectChat = useCallback(
     async (id: string) => {
-      if (isStreaming || isRecapping) return;
+      if (isStreaming || isRecapping || isDreaming) return;
       try {
         const res = await api.getChat(id);
         setSession(res.session);
@@ -231,33 +248,33 @@ export function App() {
         if (typeof res.session.min_p === 'number') setMinP(res.session.min_p);
         if (res.session.reasoning_effort) setReasoningEffort(res.session.reasoning_effort);
         if (res.session.web_mode) setWebMode(res.session.web_mode);
-        setTranslateMode(Boolean(res.session.translate_mode));
         const lastAsst = [...res.session.messages].reverse().find((m) => m.role === 'assistant');
         setActivatedCards(lastAsst?.rag_cards ?? []);
+        setAttachedImages([]);
         window.setTimeout(() => scrollToBottom(false), 30);
       } catch (err) {
         showToast(`Не удалось открыть чат: ${(err as Error).message}`);
       }
     },
-    [isStreaming, isRecapping, scrollToBottom, showToast],
+    [isStreaming, isRecapping, isDreaming, scrollToBottom, showToast],
   );
 
   const handleCreateChat = useCallback(() => {
-    if (isStreaming || isRecapping) return;
-    // Pure local draft — only persisted to backend once the user actually sends a message
+    if (isStreaming || isRecapping || isDreaming) return;
     setSession(null);
     setActiveTokens(0);
     setActivatedCards([]);
+    setAttachedImages([]);
     setLiveTokS(0);
     setDraftSystemPrompt('');
     setDraftAutoRecap(true);
     setDraftThresholdPct(70);
     setRackOpen(false);
-  }, [isStreaming, isRecapping]);
+  }, [isStreaming, isRecapping, isDreaming]);
 
   const handleDeleteChat = useCallback(
     async (id: string) => {
-      if (isStreaming || isRecapping) return;
+      if (isStreaming || isRecapping || isDreaming) return;
       try {
         await api.deleteChat(id);
         const list = await refreshChatList();
@@ -267,17 +284,23 @@ export function App() {
             const next = await api.getChat(nonEmpty[0].id);
             setSession(next.session);
             setActiveTokens(next.active_tokens);
+            if (typeof next.session.temperature === 'number') setTemperature(next.session.temperature);
+            if (typeof next.session.top_k === 'number') setTopK(next.session.top_k);
+            if (typeof next.session.min_p === 'number') setMinP(next.session.min_p);
+            if (next.session.reasoning_effort) setReasoningEffort(next.session.reasoning_effort);
+            if (next.session.web_mode) setWebMode(next.session.web_mode);
           } else {
             setSession(null);
             setActiveTokens(0);
           }
           setActivatedCards([]);
+          setAttachedImages([]);
         }
       } catch (err) {
         showToast(`Ошибка удаления: ${(err as Error).message}`);
       }
     },
-    [isStreaming, isRecapping, refreshChatList, session?.id, showToast],
+    [isStreaming, isRecapping, isDreaming, refreshChatList, session?.id, showToast],
   );
 
   const handleUpdateSession = useCallback(
@@ -430,48 +453,46 @@ export function App() {
     abortRef.current = null;
   }, []);
 
-  const sendText = useCallback(
-    async (rawText: string) => {
-      const content = rawText.trim();
-      if (!content || isStreaming || isRecapping || isDreaming) return;
-
-      // Lazily create a persisted chat only when the first message is actually sent
-      let activeSession = session;
-      if (!activeSession) {
-        try {
-          const titleDraft = content.slice(0, 42);
-          const created = await api.createChat({
-            title: titleDraft || 'Новый чат',
-            system_prompt: draftSystemPrompt || undefined,
-            auto_recap: draftAutoRecap,
-            recap_threshold_pct: draftThresholdPct,
-          });
-          activeSession = created.session;
-          setSession(activeSession);
-        } catch (err) {
-          showToast(`Ошибка создания чата: ${(err as Error).message}`);
-          return;
-        }
+  const handleAttachFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      saveMobileDraft(session?.id ?? null, input);
+      const slotsLeft = Math.max(0, 4 - attachedImages.length);
+      if (slotsLeft === 0) {
+        showToast('Максимум 4 фото на одно сообщение');
+        return;
       }
+      setIsUploadingImage(true);
+      try {
+        const added: AttachedImage[] = [];
+        for (const f of list.slice(0, slotsLeft)) {
+          const blob = await compressImageFile(f, 1024, 0.85);
+          const up = await api.uploadImage(blob);
+          added.push(up);
+        }
+        if (added.length > 0) {
+          setAttachedImages((prev) => [...prev, ...added]);
+        }
+      } catch (err) {
+        showToast(`Ошибка фото: ${(err as Error).message}`);
+      } finally {
+        setIsUploadingImage(false);
+      }
+    },
+    [attachedImages.length, input, session?.id, showToast],
+  );
 
-      const chatId = activeSession.id;
-      const optimisticUserMsg = {
-        id: `temp-u-${Date.now()}`,
-        role: 'user' as const,
-        content,
-        reasoning: '',
-        archived: false,
-        tok_s: 0,
-        gen_tokens: 0,
-        think_ms: 0,
-        rag_cards: [],
-        timestamp: Math.floor(Date.now() / 1000),
-      };
+  const handleRemoveImage = useCallback((id: string) => {
+    setAttachedImages((prev) => prev.filter((img) => img.id !== id));
+  }, []);
 
-      setSession((prev) =>
-        prev ? { ...prev, messages: [...prev.messages, optimisticUserMsg] } : prev,
-      );
-      setInput('');
+  const streamChatTurn = useCallback(
+    async (
+      chatId: string,
+      content: string,
+      opts: { regenerate?: boolean; images?: string[] } = {},
+    ) => {
       setIsStreaming(true);
       setStreamReasoning('');
       setStreamContent('');
@@ -517,8 +538,10 @@ export function App() {
             top_k: topK,
             min_p: minP,
             web_mode: webMode,
-            translate_mode: translateMode,
-            director_note: reasoningEffort === 'rp' && directorNote.trim() ? directorNote.trim() : undefined,
+            director_note:
+              reasoningEffort === 'rp' && directorNote.trim() ? directorNote.trim() : undefined,
+            regenerate: Boolean(opts.regenerate),
+            images: opts.images ?? [],
             max_tokens: 24576,
           },
           {
@@ -573,7 +596,13 @@ export function App() {
               setIsThinkingNow(false);
               setLiveTools((prev) => [
                 ...prev,
-                { id: `${d.round}-${d.id}`, name: d.name, target: d.target, mode: d.mode, status: 'running' },
+                {
+                  id: `${d.round}-${d.id}`,
+                  name: d.name,
+                  target: d.target,
+                  mode: d.mode,
+                  status: 'running',
+                },
               ]);
             },
             onToolDone: (d) => {
@@ -585,24 +614,15 @@ export function App() {
                 ),
               );
             },
-            onTranslateStatus: (d) => {
-              if (d.stage === 'ru_to_en') {
-                showToast('Перевод вопроса RU → EN...');
-              } else if (d.stage === 'en_to_ru') {
-                showToast('Перевод ответа EN → RU...');
-              }
-            },
-            onTranslateChunk: (d) => {
-              pendingContentRef.current = '';
-              setStreamContent(d.content);
-            },
             onDone: (d) => {
               setLiveTokS(d.tok_s);
               setActiveTokens(d.active_tokens);
               setMaxCtx(d.max_ctx);
-              setSession((prev) =>
-                prev ? { ...prev, messages: [...prev.messages, d.message] } : prev,
-              );
+              setSession((prev) => {
+                if (!prev) return prev;
+                if (prev.messages.some((m) => m.id === d.message.id)) return prev;
+                return { ...prev, messages: [...prev.messages, d.message] };
+              });
               if (reasoningEffort === 'rp' && autoDream) {
                 setIsDreaming(true);
                 void api
@@ -615,6 +635,17 @@ export function App() {
                         : prev,
                     );
                     void api.listWorlds().then(setWorlds).catch(() => {});
+                  })
+                  .catch(() => {})
+                  .finally(() => setIsDreaming(false));
+              } else if (reasoningEffort !== 'rp' && autoChatDream) {
+                setIsDreaming(true);
+                void api
+                  .triggerChatDream(chatId)
+                  .then((res) => {
+                    setSession(res.session);
+                    setActiveTokens(res.active_tokens);
+                    void refreshChatList();
                   })
                   .catch(() => {})
                   .finally(() => setIsDreaming(false));
@@ -648,23 +679,88 @@ export function App() {
       }
     },
     [
-      session,
-      draftSystemPrompt,
-      draftAutoRecap,
-      draftThresholdPct,
-      isStreaming,
-      isRecapping,
-      isDreaming,
       reasoningEffort,
       webMode,
-      translateMode,
       directorNote,
       autoDream,
+      autoChatDream,
       temperature,
       topK,
       minP,
       scrollToBottom,
       refreshChatList,
+      showToast,
+    ],
+  );
+
+  const sendText = useCallback(
+    async (rawText: string, imageIds?: string[]) => {
+      const content = rawText.trim();
+      const imgs = imageIds ?? attachedImages.map((x) => x.id);
+      if ((!content && imgs.length === 0) || isStreaming || isRecapping || isDreaming) return;
+
+      let activeSession = session;
+      if (!activeSession) {
+        try {
+          const titleDraft = (content || 'Фото').slice(0, 42);
+          const created = await api.createChat({
+            title: titleDraft || 'Новый чат',
+            system_prompt: draftSystemPrompt || undefined,
+            auto_recap: draftAutoRecap,
+            recap_threshold_pct: draftThresholdPct,
+            temperature,
+            top_k: topK,
+            min_p: minP,
+            reasoning_effort: reasoningEffort,
+            web_mode: webMode,
+          });
+          activeSession = created.session;
+          setSession(activeSession);
+        } catch (err) {
+          showToast(`Ошибка создания чата: ${(err as Error).message}`);
+          return;
+        }
+      }
+
+      const chatId = activeSession.id;
+      const optimisticUserMsg = {
+        id: `temp-u-${Date.now()}`,
+        role: 'user' as const,
+        content,
+        reasoning: '',
+        archived: false,
+        tok_s: 0,
+        gen_tokens: 0,
+        think_ms: 0,
+        rag_cards: [],
+        images: imgs,
+        timestamp: Math.floor(Date.now() / 1000),
+      };
+
+      setSession((prev) =>
+        prev ? { ...prev, messages: [...prev.messages, optimisticUserMsg] } : prev,
+      );
+      setInput('');
+      setAttachedImages([]);
+      clearMobileDraft();
+
+      await streamChatTurn(chatId, content, { regenerate: false, images: imgs });
+    },
+    [
+      session,
+      attachedImages,
+      draftSystemPrompt,
+      draftAutoRecap,
+      draftThresholdPct,
+      temperature,
+      topK,
+      minP,
+      reasoningEffort,
+      webMode,
+      isStreaming,
+      isRecapping,
+      isDreaming,
+      streamChatTurn,
       showToast,
     ],
   );
@@ -829,6 +925,44 @@ export function App() {
     [world, refreshWorlds, showToast],
   );
 
+  const handleDeleteWorld = useCallback(
+    async (worldId: string) => {
+      if (isStreaming || isRecapping || isDreaming) return;
+      try {
+        await api.deleteWorld(worldId);
+        if (world?.id === worldId) {
+          setWorld(null);
+        }
+        if (session && session.world_id === worldId) {
+          const res = await api.patchChat(session.id, { world_id: '' });
+          setSession(res.session);
+        }
+        await refreshWorlds();
+        showToast('Мир удалён');
+      } catch (err) {
+        showToast(`Ошибка удаления мира: ${(err as Error).message}`);
+      }
+    },
+    [isStreaming, isRecapping, isDreaming, world?.id, session, refreshWorlds, showToast],
+  );
+
+  const handleTriggerChatDream = useCallback(async () => {
+    if (!session || isStreaming || isRecapping || isDreaming) return;
+    setIsDreaming(true);
+    showToast('Сон: перевариваю диалог в память чата…');
+    try {
+      const res = await api.triggerChatDream(session.id);
+      setSession(res.session);
+      setActiveTokens(res.active_tokens);
+      await refreshChatList();
+      showToast(`Сон готов (${res.elapsed_sec}s): обновлено карточек ${res.cards_updated}`);
+    } catch (err) {
+      showToast(`Ошибка Сна: ${(err as Error).message}`);
+    } finally {
+      setIsDreaming(false);
+    }
+  }, [session, isStreaming, isRecapping, isDreaming, refreshChatList, showToast]);
+
   const handleTriggerDream = useCallback(async () => {
     if (!session || isStreaming || isRecapping || isDreaming) return;
     setIsDreaming(true);
@@ -848,23 +982,45 @@ export function App() {
     }
   }, [session, isStreaming, isRecapping, isDreaming, refreshWorlds, showToast]);
 
-  const handleRegenerate = useCallback(async () => {
-    if (!session || isStreaming || isRecapping) return;
-    const msgs = session.messages;
-    if (msgs.length < 2) return;
-    const last = msgs[msgs.length - 1];
-    const prevUser = msgs[msgs.length - 2];
-    if (last.role !== 'assistant' || prevUser.role !== 'user') return;
-    try {
-      await api.deleteMessage(session.id, last.id);
-      const afterDel = await api.deleteMessage(session.id, prevUser.id);
-      setSession(afterDel.session);
-      setActiveTokens(afterDel.active_tokens);
-      void sendText(prevUser.content);
-    } catch (err) {
-      showToast(`Ошибка перегенерации: ${(err as Error).message}`);
-    }
-  }, [session, isStreaming, isRecapping, sendText, showToast]);
+  const handleRegenerate = useCallback(
+    async (msgId: string) => {
+      if (!session || isStreaming || isRecapping || isDreaming) return;
+      const msgs = session.messages;
+      const idx = msgs.findIndex((m) => m.id === msgId);
+      if (idx === -1) return;
+      const target = msgs[idx];
+
+      if (target.role === 'user') {
+        if (idx !== msgs.length - 1) return;
+        await streamChatTurn(session.id, target.content, {
+          regenerate: true,
+          images: target.images ?? [],
+        });
+        return;
+      }
+
+      // Target is an assistant message: locate the preceding user message, truncate from target onward, then regenerate
+      let userIdx = idx - 1;
+      while (userIdx >= 0 && msgs[userIdx].role !== 'user') {
+        userIdx -= 1;
+      }
+      if (userIdx < 0) return;
+      const prevUser = msgs[userIdx];
+
+      try {
+        const afterDel = await api.deleteMessage(session.id, target.id, true);
+        setSession(afterDel.session);
+        setActiveTokens(afterDel.active_tokens);
+        await streamChatTurn(session.id, prevUser.content, {
+          regenerate: true,
+          images: prevUser.images ?? [],
+        });
+      } catch (err) {
+        showToast(`Ошибка перегенерации: ${(err as Error).message}`);
+      }
+    },
+    [session, isStreaming, isRecapping, isDreaming, streamChatTurn, showToast],
+  );
 
   const lastAssistantIdx = useMemo(() => {
     if (!session) return -1;
@@ -996,11 +1152,15 @@ export function App() {
                 onToggleAutoDream={setAutoDream}
                 onSelectWorld={handleSelectWorld}
                 onCreateWorld={handleCreateWorld}
+                onDeleteWorld={handleDeleteWorld}
                 onSaveScene={handleSaveScene}
                 onCreateWorldEntry={handleCreateWorldEntry}
                 onPatchWorldEntry={handlePatchWorldEntry}
                 onDeleteWorldEntry={handleDeleteWorldEntry}
                 onTriggerDream={handleTriggerDream}
+                onTriggerChatDream={handleTriggerChatDream}
+                autoChatDream={autoChatDream}
+                onToggleAutoChatDream={setAutoChatDream}
                 onClose={() => {
                   setRackOpen(false);
                   setFocusSysPrompt(false);
@@ -1070,8 +1230,11 @@ export function App() {
                         <MessageRow
                           msg={msg}
                           index={idx}
-                          disabled={isStreaming || isRecapping}
+                          disabled={isStreaming || isRecapping || isDreaming}
                           isLastAssistant={idx === lastAssistantIdx && idx === session.messages.length - 1}
+                          isOrphanLastUser={
+                            msg.role === 'user' && idx === session.messages.length - 1
+                          }
                           onClickRagBadge={() => setRackOpen(true)}
                           onDeleteMessage={handleDeleteMessage}
                           onDeleteThought={handleDeleteThought}
@@ -1121,11 +1284,10 @@ export function App() {
               setWebMode(v);
               if (session) void api.patchChat(session.id, { web_mode: v }).catch(() => {});
             }}
-            translateMode={translateMode}
-            onChangeTranslateMode={(v) => {
-              setTranslateMode(v);
-              if (session) void api.patchChat(session.id, { translate_mode: v }).catch(() => {});
-            }}
+            attachedImages={attachedImages}
+            isUploadingImage={isUploadingImage}
+            onAttachFiles={handleAttachFiles}
+            onRemoveImage={handleRemoveImage}
             directorNote={directorNote}
             onChangeDirectorNote={setDirectorNote}
             torAvailable={torAvailable}

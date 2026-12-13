@@ -63,6 +63,7 @@ export interface WorldPanelProps {
   onToggleAutoDream?: (v: boolean) => void;
   onSelectWorld: (worldId: string) => void;
   onCreateWorld: (name: string) => void;
+  onDeleteWorld?: (worldId: string) => void;
   onSaveScene: (scene: SceneHud) => void;
   onCreateEntry: (entry: {
     kind: string;
@@ -102,6 +103,7 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
   onToggleAutoDream,
   onSelectWorld,
   onCreateWorld,
+  onDeleteWorld,
   onSaveScene,
   onCreateEntry,
   onPatchEntry,
@@ -110,6 +112,7 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
 }) => {
   const [showNewWorld, setShowNewWorld] = useState(false);
   const [newWorldName, setNewWorldName] = useState('');
+  const [confirmDeleteWorld, setConfirmDeleteWorld] = useState(false);
   const [kindFilter, setKindFilter] = useState<KindFilter>('ALL');
   const [showEntryForm, setShowEntryForm] = useState(false);
   const [entryKind, setEntryKind] = useState<string>('CHARACTER');
@@ -128,6 +131,7 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
   useEffect(() => {
     setShowNewWorld(false);
     setNewWorldName('');
+    setConfirmDeleteWorld(false);
     setKindFilter('ALL');
     setShowEntryForm(false);
     setEditingId(null);
@@ -284,13 +288,55 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
           </select>
           <button
             type="button"
-            onClick={() => setShowNewWorld((prev) => !prev)}
-            className="flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#181816] px-2.5 py-1.5 text-[11px] text-[#BDB8AE] transition-colors hover:border-[#3FB950]/40 hover:text-[#3FB950]"
+            onClick={() => {
+              setConfirmDeleteWorld(false);
+              setShowNewWorld((prev) => !prev);
+            }}
+            className="flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#181816] px-2.5 py-1.5 text-[11px] text-[#BDB8AE] transition-colors hover:border-[#3FB950]/40 hover:text-[#3FB950] cursor-pointer"
           >
             <PlusIcon className="h-3.5 w-3.5" />
             Мир
           </button>
+          {world && onDeleteWorld && !confirmDeleteWorld ? (
+            <button
+              type="button"
+              onClick={() => {
+                setShowNewWorld(false);
+                setConfirmDeleteWorld(true);
+              }}
+              title="Удалить текущий мир"
+              aria-label="Удалить мир"
+              className="flex items-center justify-center rounded-md border border-white/[0.08] bg-[#181816] p-2 text-[#78746C] transition-colors hover:border-[#E04F26]/40 hover:text-[#E04F26] active:text-[#E04F26] cursor-pointer"
+            >
+              <TrashIcon className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
         </div>
+
+        {world && onDeleteWorld && confirmDeleteWorld ? (
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-[#E04F26]/40 bg-[#241410] px-2.5 py-1.5 text-[11.5px]">
+            <span className="truncate text-[#EAE7E1]">Удалить «{world.name}»?</span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteWorld(world.id);
+                  setConfirmDeleteWorld(false);
+                }}
+                className="rounded border border-[#E04F26]/60 bg-[#E04F26] px-2 py-0.5 text-[11px] font-medium text-[#111110] hover:bg-[#ED5D34] cursor-pointer"
+              >
+                Да
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteWorld(false)}
+                className="rounded border border-white/[0.12] px-2 py-0.5 text-[11px] text-[#BDB8AE] hover:text-white cursor-pointer"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {showNewWorld ? (
           <form onSubmit={submitNewWorld} className="mt-2 flex items-center gap-2">
@@ -600,7 +646,7 @@ export const WorldPanel: React.FC<WorldPanelProps> = ({
                       type="button"
                       onClick={() => onDeleteEntry(entry.id)}
                       aria-label="Удалить"
-                      className="rounded border border-white/[0.08] p-1.5 text-[#78746C] hover:text-[#E04F26]"
+                      className="rounded border border-white/[0.08] p-2 text-[#78746C] hover:text-[#E04F26] active:text-[#E04F26] cursor-pointer"
                     >
                       <TrashIcon className="h-3.5 w-3.5" />
                     </button>
