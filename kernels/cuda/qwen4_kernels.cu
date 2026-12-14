@@ -2574,19 +2574,41 @@ __global__ void router_doorbell_batch_256_kernel(
     for (int b = 0; b < batch; ++b) {
         block_parallel_top8_256(logits[(size_t)b * 256 + tid], tid, s_best_id, s_best_p);
         if (tid == 0) {
-            float wsum = 0.0f;
-            for (int k = 0; k < 8; ++k) wsum += s_best_p[k];
-            float inv_wsum = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+            float wsum_all = 0.0f;
+            for (int k = 0; k < 8; ++k) wsum_all += s_best_p[k];
+            float inv_all = (wsum_all > 0.0f) ? (1.0f / wsum_all) : 0.0f;
+
+            // Cache-Aware Dynamic Top-K: keep top-4 always + all HOT VRAM experts;
+            // prune weak COLD DDR4 misses (k >= 4, weight < 8%) and renormalize remaining weights!
+            bool keep[8];
+            int slots[8];
+            float kept_sum = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                int sl = layer_slot_table[s_best_id[k]];
+                slots[k] = sl;
+                float w_raw = s_best_p[k] * inv_all;
+                if (k >= 4 && sl < 0 && w_raw < 0.08f) {
+                    keep[k] = false;
+                } else {
+                    keep[k] = true;
+                    kept_sum += s_best_p[k];
+                }
+            }
+            float inv_kept = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 0.0f;
 
             for (int k = 0; k < 8; ++k) {
                 int bk = b * 8 + k;
                 int eid = s_best_id[k];
-                int sl = layer_slot_table[eid];
-                float w = s_best_p[k] * inv_wsum;
+                int sl = slots[k];
                 db->all_eids[bk] = eid;
-                if (sl >= 0) {
+                if (!keep[k]) {
+                    d_hot_slots[bk] = -1;
+                    d_hot_weights[bk] = 0.0f;
+                    db->cold_ids[bk] = -1;
+                    db->cold_weights[bk] = 0.0f;
+                } else if (sl >= 0) {
                     d_hot_slots[bk] = sl;
-                    d_hot_weights[bk] = w;
+                    d_hot_weights[bk] = s_best_p[k] * inv_kept;
                     db->cold_ids[bk] = -1;
                     db->cold_weights[bk] = 0.0f;
                     db->n_hot++;
@@ -2594,7 +2616,7 @@ __global__ void router_doorbell_batch_256_kernel(
                     d_hot_slots[bk] = -1;
                     d_hot_weights[bk] = 0.0f;
                     db->cold_ids[bk] = eid;
-                    db->cold_weights[bk] = w;
+                    db->cold_weights[bk] = s_best_p[k] * inv_kept;
                     db->n_cold++;
                     s_ncold++;
                 }
@@ -2723,19 +2745,41 @@ __global__ void router_doorbell_256_kernel(
     block_parallel_top8_256(logits[tid], tid, s_best_id, s_best_p);
 
     if (tid == 0) {
-        float wsum = 0.0f;
-        for (int k = 0; k < 8; ++k) wsum += s_best_p[k];
-        float inv_wsum = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+        float wsum_all = 0.0f;
+        for (int k = 0; k < 8; ++k) wsum_all += s_best_p[k];
+        float inv_all = (wsum_all > 0.0f) ? (1.0f / wsum_all) : 0.0f;
+
+        // Cache-Aware Dynamic Top-K: keep top-4 always + all HOT VRAM experts;
+        // prune weak COLD DDR4 misses (k >= 4, weight < 8%) and renormalize remaining weights!
+        bool keep[8];
+        int slots[8];
+        float kept_sum = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            int sl = layer_slot_table[s_best_id[k]];
+            slots[k] = sl;
+            float w_raw = s_best_p[k] * inv_all;
+            if (k >= 4 && sl < 0 && w_raw < 0.08f) {
+                keep[k] = false;
+            } else {
+                keep[k] = true;
+                kept_sum += s_best_p[k];
+            }
+        }
+        float inv_kept = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 0.0f;
 
         int n_hot = 0, n_cold = 0;
         for (int k = 0; k < 8; ++k) {
             int eid = s_best_id[k];
-            int sl = layer_slot_table[eid];
-            float w = s_best_p[k] * inv_wsum;
+            int sl = slots[k];
             db->all_eids[k] = eid;
-            if (sl >= 0) {
+            if (!keep[k]) {
+                d_hot_slots[k] = -1;
+                d_hot_weights[k] = 0.0f;
+                db->cold_ids[k] = -1;
+                db->cold_weights[k] = 0.0f;
+            } else if (sl >= 0) {
                 d_hot_slots[k] = sl;
-                d_hot_weights[k] = w;
+                d_hot_weights[k] = s_best_p[k] * inv_kept;
                 db->cold_ids[k] = -1;
                 db->cold_weights[k] = 0.0f;
                 n_hot++;
@@ -2743,7 +2787,7 @@ __global__ void router_doorbell_256_kernel(
                 d_hot_slots[k] = -1;
                 d_hot_weights[k] = 0.0f;
                 db->cold_ids[k] = eid;
-                db->cold_weights[k] = w;
+                db->cold_weights[k] = s_best_p[k] * inv_kept;
                 n_cold++;
             }
         }
