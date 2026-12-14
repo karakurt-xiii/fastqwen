@@ -606,7 +606,15 @@ pub fn execute_code_tool(call: &ParsedToolCall, ctx: &mut ToolExecContext<'_>) -
                 return res;
             }
             let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let content_owned: String = match args.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v @ Value::Object(_)) | Some(v @ Value::Array(_)) => {
+                    serde_json::to_string_pretty(v).unwrap_or_default()
+                }
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string(),
+            };
+            let content = content_owned.as_str();
 
             match resolve_project_path(proj_root, path_str, ctx.full_access) {
                 Ok(p) => {

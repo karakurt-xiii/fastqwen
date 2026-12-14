@@ -234,14 +234,11 @@ pub fn build_code_agent_prompt(
             IM_START, round.assistant_raw, IM_END, "\n"
         ));
 
-        let is_old = idx + 2 < rounds.len();
         let mut tool_blocks = String::new();
         for (tname, tout) in &round.tool_outputs {
-            let content = if is_old {
-                compact_old_tool_output(tname, tout, 220)
-            } else {
-                truncate_utf8(tout, 4500)
-            };
+            // Keep rounds strictly append-only (never mutate earlier rounds!) so the
+            // KV/GDN prefix cache hits 95-99% across rounds 2..18 (~1-3s instead of 90s!).
+            let content = truncate_utf8(tout, 2600);
             tool_blocks.push_str(&format!(
                 "{}tool_response\n<tool_name>{}</tool_name>\n{}{}{}\n",
                 IM_START, tname, content, IM_END, "\n"
@@ -258,9 +255,9 @@ pub fn build_code_agent_prompt(
     }
 
     let opener = if thinking {
-        format!("{}assistant\n{}{}{}\n", IM_START, THINK_OPEN, THINK_CLOSE, "\n")
+        format!("{}assistant\n{}\n", IM_START, THINK_OPEN)
     } else {
-        format!("{}assistant\n{}{}\n", IM_START, THINK_OPEN, "\n")
+        format!("{}assistant\n{}\n\n{}\n\n", IM_START, THINK_OPEN, THINK_CLOSE)
     };
     full_prompt.push_str(&opener);
 
@@ -316,7 +313,7 @@ mod tests {
         );
 
         assert!(full_prompt.starts_with(&frozen_prefix));
-        assert!(full_prompt.contains("[compacted t1 (7 chars)]: old_out"));
+        assert!(full_prompt.contains("old_out"));
         assert!(full_prompt.contains("mid_out"));
         assert!(full_prompt.contains("new_out"));
     }

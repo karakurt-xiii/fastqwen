@@ -496,8 +496,9 @@ export const api = {
         }
         if (buffer.trim()) dispatch(buffer);
       } catch (err) {
-        if ((err as Error)?.name === 'AbortError') return;
-        callbacks.onError?.(err as Error);
+        if ((err as Error)?.name !== 'AbortError') {
+          callbacks.onError?.(err as Error);
+        }
         throw err;
       } finally {
         reader.releaseLock();
