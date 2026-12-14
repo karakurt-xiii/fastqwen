@@ -3058,6 +3058,13 @@ struct CodeSendReq {
     thinking: Option<bool>,
 }
 
+fn append_project_log(proj_dir: &Path, line: &str) {
+    let log_path = proj_dir.join("agent.log");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "[{}] {}", now_unix_ms(), line);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_code_routes(
     method: &str,
@@ -3401,7 +3408,21 @@ fn handle_code_routes(
             let dynamic_sys = init_prefix.dynamic_system_block;
 
             let max_ctx = eng.cfg.max_ctx;
-            let max_rounds: usize = if mode == CodeMode::Plan { 8 } else { 18 };
+            let max_rounds: usize = if mode == CodeMode::Plan { 4 } else { 18 };
+            let turn_start = Instant::now();
+            let prompt_preview: String = req.content.chars().take(120).collect::<String>().replace('\n', " ");
+            append_project_log(
+                &proj_dir,
+                &format!(
+                    "TURN_START chat={} mode={} web={} full_access={} thinking={} prompt=\"{}\"",
+                    cid,
+                    mode.as_str(),
+                    web_mode.as_str(),
+                    full_access,
+                    thinking,
+                    prompt_preview
+                ),
+            );
             let mut rounds: Vec<RoundToolTurn> = Vec::new();
             let mut turn_traces: Vec<CodeToolTrace> = Vec::new();
             let mut turn_diffs: Vec<FileDiffEntry> = Vec::new();
@@ -3465,12 +3486,14 @@ fn handle_code_routes(
                     }
                 }
 
+                let t_pf = Instant::now();
                 let save_prefix_at = align_prefix_tokens_4(prompt_slice.len().saturating_sub(4));
-                let (next_tok, _) = eng.prefill_cached_with_prefix_save(
+                let (next_tok, newly_prefilled) = eng.prefill_cached_with_prefix_save(
                     prompt_slice,
                     mtp_head.as_deref_mut(),
                     save_prefix_at,
                 )?;
+                let pf_ms = t_pf.elapsed().as_millis() as u64;
                 eng.vis_overrides.clear();
 
                 let mut utf8_buf: Vec<u8> = Vec::new();
@@ -3579,8 +3602,9 @@ fn handle_code_routes(
                     },
                 );
 
+                let round_dec_s = t_round_dec.elapsed().as_secs_f64();
                 total_gen_tokens += round_gen;
-                total_decode_secs += t_round_dec.elapsed().as_secs_f64();
+                total_decode_secs += round_dec_s;
                 if !round_thinking.trim().is_empty() {
                     if !full_thinking.is_empty() {
                         full_thinking.push_str("\n---\n");
@@ -3596,6 +3620,22 @@ fn handle_code_routes(
                 }
 
                 let (clean_text, calls) = extract_qwen4_tool_calls(&round_raw_content);
+                append_project_log(
+                    &proj_dir,
+                    &format!(
+                        "ROUND r={} prompt_tok={} new_pf={} pf_ms={} gen_tok={} dec_ms={} tok_s={:.1} think_c={} text_c={} calls={}",
+                        round + 1,
+                        prompt_slice.len(),
+                        newly_prefilled,
+                        pf_ms,
+                        round_gen,
+                        (round_dec_s * 1000.0) as u64,
+                        if round_dec_s > 1e-4 { round_gen as f64 / round_dec_s } else { 0.0 },
+                        round_thinking.len(),
+                        clean_text.len(),
+                        calls.len(),
+                    ),
+                );
                 if calls.is_empty() {
                     final_content = clean_text.trim().to_string();
                     break;
@@ -3677,6 +3717,19 @@ fn handle_code_routes(
                         let _ = code_projects.save_chat(&session);
                     }
 
+                    append_project_log(
+                        &proj_dir,
+                        &format!(
+                            "TOOL id={} name={} ok={} ms={} out_c={} exit={:?} args={}",
+                            trace_id,
+                            call.name,
+                            exec_res.ok,
+                            dur_ms,
+                            exec_res.output.len(),
+                            exec_res.shell_exit_code,
+                            args_preview.replace('\n', " "),
+                        ),
+                    );
                     turn_traces.push(CodeToolTrace {
                         id: trace_id,
                         name: call.name.clone(),
@@ -3699,6 +3752,96 @@ fn handle_code_routes(
                     final_content = clean_text.trim().to_string();
                 }
             }
+
+            // If we exhausted max_rounds while still calling tools and got empty final_content,
+            // run 1 concise wrap-up turn (no thinking) so the user ALWAYS gets a written summary/plan.
+            if !aborted && final_content.is_empty() && !rounds.is_empty() {
+                rounds.push(RoundToolTurn {
+                    assistant_raw: String::new(),
+                    tool_outputs: vec![(
+                        "system".to_string(),
+                        "Tool round limit reached. Do NOT call any more tools. Write your final response/plan for the user now.".to_string(),
+                    )],
+                });
+                let (wrap_prompt, _) = build_code_agent_prompt(
+                    &static_sys,
+                    &dynamic_sys,
+                    &history_before,
+                    &user_text_with_vis,
+                    0,
+                    &rounds,
+                    false,
+                    false,
+                );
+                let wrap_ids = tok.encode(&wrap_prompt, false);
+                let limit = max_ctx.saturating_sub(256);
+                let wrap_slice = if wrap_ids.len() > limit {
+                    &wrap_ids[wrap_ids.len() - limit..]
+                } else {
+                    &wrap_ids[..]
+                };
+                if let Ok((next_tok, _)) = eng.prefill_cached_with_prefix_save(
+                    wrap_slice,
+                    mtp_head.as_deref_mut(),
+                    align_prefix_tokens_4(wrap_slice.len().saturating_sub(4)),
+                ) {
+                    let mut utf8_buf: Vec<u8> = Vec::new();
+                    let mut wrap_text = String::new();
+                    let t_w = Instant::now();
+                    let (w_gen, _) = run_generation_loop(
+                        eng,
+                        mtp_head.as_deref_mut(),
+                        tok,
+                        next_tok,
+                        wrap_slice.len(),
+                        2048.min(max_ctx.saturating_sub(wrap_slice.len() + 2)),
+                        max_ctx,
+                        0.30,
+                        10,
+                        0.20,
+                        draft_k,
+                        None,
+                        |tid, cur_gen, _| {
+                            if tid == tok.think_start_id || tid == tok.think_end_id || tid == tok.tool_call_start_id || tid == tok.tool_call_end_id {
+                                return true;
+                            }
+                            utf8_buf.extend_from_slice(&tok.decode_token_bytes(tid));
+                            if let Ok(s) = std::str::from_utf8(&utf8_buf) {
+                                let piece = s.to_string();
+                                utf8_buf.clear();
+                                wrap_text.push_str(&piece);
+                                let el = (total_decode_secs + t_w.elapsed().as_secs_f64()).max(1e-4);
+                                let live_ts = (((total_gen_tokens + cur_gen) as f64 / el) * 10.0).round() / 10.0;
+                                if !send_sse_event(
+                                    stream,
+                                    "delta",
+                                    &serde_json::json!({ "content": piece, "tok_s": live_ts, "round": max_rounds + 1 }).to_string(),
+                                ) {
+                                    aborted = true;
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    );
+                    total_gen_tokens += w_gen;
+                    total_decode_secs += t_w.elapsed().as_secs_f64();
+                    let (clean_wrap, _) = extract_qwen4_tool_calls(&wrap_text);
+                    final_content = clean_wrap.trim().to_string();
+                }
+            }
+
+            append_project_log(
+                &proj_dir,
+                &format!(
+                    "TURN_END rounds={} total_ms={} content_c={} plan_steps={} aborted={}",
+                    rounds.len(),
+                    turn_start.elapsed().as_millis(),
+                    final_content.len(),
+                    session.plan.len(),
+                    aborted
+                ),
+            );
 
             let cp_meta = checkpoint.finalize()?;
             let cp_id_opt = cp_meta.as_ref().map(|m| m.id.clone());

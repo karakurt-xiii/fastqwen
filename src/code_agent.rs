@@ -56,7 +56,12 @@ pub fn build_code_system_blocks(
 
     match mode {
         CodeMode::Plan => static_sys.push_str(
-            "Plan mode: read-only + mandatory `plan_update`, ask approval.\n",
+            "MODE: PLAN (read-only). Explore briefly (1-2 rounds max). If `list_dir` is empty, \
+             this is a brand-new empty folder — DO NOT keep calling `list_dir`, `search_code`, \
+             or `read_file` on nonexistent files! Immediately call `plan_update` ONCE with a \
+             JSON array of `{\"title\": \"...\", \"status\": \"pending\", \"detail\": \"...\"}` \
+             steps, then STOP calling tools and present your concise Markdown plan asking the \
+             user to approve it.\n",
         ),
         CodeMode::Code => static_sys.push_str(
             "Code mode: autonomous turbo coding, read exact line ranges, surgical edits, \

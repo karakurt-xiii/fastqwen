@@ -734,17 +734,52 @@ pub fn execute_code_tool(call: &ParsedToolCall, ctx: &mut ToolExecContext<'_>) -
             if let Some(Value::Array(arr)) = parsed {
                 let mut new_plan = Vec::new();
                 for item in arr {
-                    let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("pending").to_string();
-                    let detail = item.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if !title.is_empty() {
-                        new_plan.push(PlanStep { title, status, detail });
+                    if let Some(s) = item.as_str() {
+                        let t = s.trim().to_string();
+                        if !t.is_empty() {
+                            new_plan.push(PlanStep {
+                                title: t,
+                                status: "pending".to_string(),
+                                detail: String::new(),
+                            });
+                        }
+                    } else if let Some(obj) = item.as_object() {
+                        let title = obj
+                            .get("title")
+                            .or_else(|| obj.get("step"))
+                            .or_else(|| obj.get("name"))
+                            .or_else(|| obj.get("task"))
+                            .or_else(|| obj.get("description"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let status = obj
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pending")
+                            .to_string();
+                        let detail = obj
+                            .get("detail")
+                            .or_else(|| obj.get("details"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !title.is_empty() {
+                            new_plan.push(PlanStep { title, status, detail });
+                        }
                     }
                 }
-                *ctx.plan = new_plan;
-                res.plan_changed = true;
-                res.output = format!("Plan updated ({} steps).", ctx.plan.len());
-                res.summary = format!("План: {} шагов", ctx.plan.len());
+                if new_plan.is_empty() {
+                    res.ok = false;
+                    res.output = "Error: `steps` produced 0 valid steps. Pass an array of objects with `{\"title\": \"...\", \"status\": \"pending\"}`.".to_string();
+                    res.summary = "План пуст (0 шагов)".to_string();
+                } else {
+                    *ctx.plan = new_plan;
+                    res.plan_changed = true;
+                    res.output = format!("Plan updated ({} steps).", ctx.plan.len());
+                    res.summary = format!("План: {} шагов", ctx.plan.len());
+                }
             } else {
                 res.ok = false;
                 res.output = "Error: `steps` must be a JSON array of {title, status, detail?}.".to_string();
