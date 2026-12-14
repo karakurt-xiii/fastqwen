@@ -743,11 +743,30 @@ pub fn execute_code_tool(call: &ParsedToolCall, ctx: &mut ToolExecContext<'_>) -
                 let mut new_plan = Vec::new();
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        let t = s.trim().to_string();
+                        let mut t = s.trim().to_string();
+                        let mut status = "pending".to_string();
+                        let lower = t.to_ascii_lowercase();
+                        for (tag, st) in [
+                            ("[done]", "done"),
+                            ("[x]", "done"),
+                            ("[in_progress]", "in_progress"),
+                            ("[in-progress]", "in_progress"),
+                            ("[failed]", "failed"),
+                            ("[pending]", "pending"),
+                        ] {
+                            if let Some(pos) = lower.find(tag) {
+                                status = st.to_string();
+                                let mut cleaned = String::new();
+                                cleaned.push_str(&t[..pos]);
+                                cleaned.push_str(&t[pos + tag.len()..]);
+                                t = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+                                break;
+                            }
+                        }
                         if !t.is_empty() {
                             new_plan.push(PlanStep {
                                 title: t,
-                                status: "pending".to_string(),
+                                status,
                                 detail: String::new(),
                             });
                         }

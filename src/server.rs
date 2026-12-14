@@ -3432,7 +3432,6 @@ fn handle_code_routes(
             let mut total_decode_secs: f64 = 0.0;
             let mut aborted = false;
             let mut had_shell_failure = false;
-            let mut failed_then_passed_hint = false;
 
             for round in 0..max_rounds {
                 let (prompt_str, _frozen_prefix) = build_code_agent_prompt(
@@ -3443,9 +3442,8 @@ fn handle_code_routes(
                     0,
                     &rounds,
                     thinking,
-                    failed_then_passed_hint,
+                    false,
                 );
-                failed_then_passed_hint = false;
 
                 let prompt_ids = tok.encode(&prompt_str, false);
                 let limit = max_ctx.saturating_sub(256);
@@ -3681,12 +3679,15 @@ fn handle_code_routes(
                     let dur_ms = t_tool.elapsed().as_millis() as u64;
                     let out_preview: String = exec_res.output.chars().take(1200).collect();
 
+                    let mut tool_out_for_model = exec_res.output;
                     if let Some(code) = exec_res.shell_exit_code {
                         if code != 0 {
                             had_shell_failure = true;
                         } else if had_shell_failure {
-                            failed_then_passed_hint = true;
                             had_shell_failure = false;
+                            tool_out_for_model.push_str(
+                                "\n[Hint: a previous command failed and now passed; if the root cause is non-obvious, log a short note to mistakes.md via code_wiki_write.]",
+                            );
                         }
                     }
 
@@ -3725,7 +3726,7 @@ fn handle_code_routes(
                             call.name,
                             exec_res.ok,
                             dur_ms,
-                            exec_res.output.len(),
+                            tool_out_for_model.len(),
                             exec_res.shell_exit_code,
                             args_preview.replace('\n', " "),
                         ),
@@ -3738,7 +3739,7 @@ fn handle_code_routes(
                         ok: exec_res.ok,
                         duration_ms: dur_ms,
                     });
-                    round_outputs.push((call.name.clone(), exec_res.output));
+                    round_outputs.push((call.name.clone(), tool_out_for_model));
                 }
 
                 if aborted {

@@ -76,7 +76,7 @@ export const CodePlanBar: React.FC<CodePlanBarProps> = ({ steps, approved, isRun
             <li key={i} className="flex items-start gap-2.5 py-1.5">
               <StatusBadge status={step.status} />
               <div className="min-w-0">
-                <div className={`text-xs leading-snug ${step.status === 'done' ? 'text-[#8B877F]' : 'text-[#EAE7E1]'}`}>
+                <div className={`text-xs leading-snug ${step.status === 'done' ? 'text-[#8B877F] line-through' : 'text-[#EAE7E1]'}`}>
                   {step.title}
                 </div>
                 {step.detail && <div className="mt-0.5 text-[11px] leading-snug text-[#8B877F]">{step.detail}</div>}

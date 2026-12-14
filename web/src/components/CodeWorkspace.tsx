@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { compressImageFile } from '../utils/image'
+import { ChromaticMarkdown } from './ChromaticMarkdown'
 import { CodePlanBar } from './CodePlanBar'
 import { CodeWikiPanel } from './CodeWikiPanel'
 import type {
@@ -792,8 +793,8 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
                         </div>
                       )}
                       {msg.content && (
-                        <div className="whitespace-pre-wrap text-sm leading-relaxed text-[#EAE7E1]">
-                          {msg.content}
+                        <div className="text-sm leading-relaxed text-[#EAE7E1]">
+                          <ChromaticMarkdown content={msg.content} />
                         </div>
                       )}
                       <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-[#8B877F]">
@@ -830,8 +831,8 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
                     <DiffViewer key={`live-${d.path}-${di}`} entry={d} />
                   ))}
                   {liveContent && (
-                    <div className="whitespace-pre-wrap text-sm leading-relaxed text-[#EAE7E1]">
-                      {liveContent}
+                    <div className="text-sm leading-relaxed text-[#EAE7E1]">
+                      <ChromaticMarkdown content={liveContent} />
                     </div>
                   )}
                 </div>
