@@ -358,7 +358,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 6 }}
                       transition={{ duration: 0.14 }}
-                      className="absolute left-0 bottom-8 w-[248px] max-w-[calc(100vw-24px)] bg-[#181816] border border-white/20 p-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] z-30 space-y-1.5"
+                      className="fixed left-3 right-3 bottom-24 sm:absolute sm:left-0 sm:right-auto sm:bottom-8 w-auto sm:w-[248px] max-w-[360px] mx-auto sm:mx-0 bg-[#181816] border border-white/20 p-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] z-40 space-y-1.5"
                     >
                       <div className="flex items-center justify-between px-1 pb-1 border-b border-white/[0.07]">
                         <span className="text-[11px] text-[#A8A49C]">Уровень мышления</span>
@@ -456,7 +456,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 6 }}
                       transition={{ duration: 0.14 }}
-                      className="absolute left-0 bottom-8 w-[276px] max-w-[calc(100vw-24px)] bg-[#181816] border border-white/20 p-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] z-30 space-y-1.5"
+                      className="fixed left-3 right-3 bottom-24 sm:absolute sm:left-0 sm:right-auto sm:bottom-8 w-auto sm:w-[276px] max-w-[360px] mx-auto sm:mx-0 bg-[#181816] border border-white/20 p-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] z-40 space-y-1.5"
                     >
                       <div className="flex items-center justify-between px-1 pb-1 border-b border-white/[0.07]">
                         <span className="text-[11px] text-[#A8A49C]">Доступ в сеть</span>
@@ -588,7 +588,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 6 }}
                       transition={{ duration: 0.14 }}
-                      className="absolute right-0 sm:left-0 sm:right-auto bottom-8 w-[276px] max-w-[calc(100vw-24px)] bg-[#181816] border border-white/20 p-3 shadow-[0_12px_32px_rgba(0,0,0,0.65)] z-30 space-y-3"
+                      className="fixed left-3 right-3 bottom-24 sm:absolute sm:left-0 sm:right-auto sm:bottom-8 w-auto sm:w-[276px] max-w-[360px] mx-auto sm:mx-0 bg-[#181816] border border-white/20 p-3 shadow-[0_12px_32px_rgba(0,0,0,0.65)] z-40 space-y-3"
                     >
                       {/* Temperature */}
                       <div className="space-y-2">
