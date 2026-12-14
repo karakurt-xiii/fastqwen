@@ -90,8 +90,8 @@ export const api = {
   triggerChatDream: (chatId: string) =>
     jsonReq<import('./types').ChatDreamResponse>(`/api/chats/${chatId}/chat-dream`, { method: 'POST' }),
 
-  async uploadImage(blob: Blob): Promise<{ id: string; url: string }> {
-    const res = await fetch('/api/uploads', {
+  async uploadImage(blob: Blob, hidden = false): Promise<{ id: string; url: string }> {
+    const res = await fetch(hidden ? '/api/uploads?hidden=1' : '/api/uploads', {
       method: 'POST',
       headers: { 'Content-Type': blob.type || 'image/jpeg' },
       body: blob,

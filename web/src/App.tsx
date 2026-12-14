@@ -456,7 +456,7 @@ export function App() {
   }, []);
 
   const handleAttachFiles = useCallback(
-    async (files: FileList | File[]) => {
+    async (files: FileList | File[], hidden = false) => {
       const list = Array.from(files);
       if (list.length === 0) return;
       saveMobileDraft(session?.id ?? null, input);
@@ -470,7 +470,7 @@ export function App() {
         const added: AttachedImage[] = [];
         for (const f of list.slice(0, slotsLeft)) {
           const blob = await compressImageFile(f, 1024, 0.85);
-          const up = await api.uploadImage(blob);
+          const up = await api.uploadImage(blob, hidden);
           added.push(up);
         }
         if (added.length > 0) {

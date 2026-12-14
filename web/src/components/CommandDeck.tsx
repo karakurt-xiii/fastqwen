@@ -22,7 +22,7 @@ interface CommandDeckProps {
   onChangeWebMode: (m: WebMode) => void;
   attachedImages: AttachedImage[];
   isUploadingImage?: boolean;
-  onAttachFiles: (files: FileList | File[]) => void;
+  onAttachFiles: (files: FileList | File[], hidden?: boolean) => void;
   onRemoveImage: (id: string) => void;
   directorNote: string;
   onChangeDirectorNote: (v: string) => void;
@@ -103,6 +103,9 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const photoWrapRef = useRef<HTMLDivElement>(null);
+  const [photoOpen, setPhotoOpen] = useState(false);
   const effortWrapRef = useRef<HTMLDivElement>(null);
   const webWrapRef = useRef<HTMLDivElement>(null);
   const tempWrapRef = useRef<HTMLDivElement>(null);
@@ -269,7 +272,20 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
-                onAttachFiles(e.target.files);
+                onAttachFiles(e.target.files, false);
+              }
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                onAttachFiles(e.target.files, true);
               }
               e.target.value = '';
             }}
@@ -518,20 +534,60 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
               </div>
 
               {/* Mobile-safe photo upload button */}
-              <button
-                type="button"
-                disabled={isStreaming || isRecapping || isDreaming || isUploadingImage || attachedImages.length >= 4}
-                onClick={() => fileInputRef.current?.click()}
-                title="Прикрепить фото (сжимается на устройстве, Ctrl+V на ПК)"
-                className={`inline-flex items-center gap-1 h-7 px-2 text-[11.5px] border transition-colors cursor-pointer select-none disabled:opacity-45 ${
-                  attachedImages.length > 0
-                    ? 'border-[#3FB950]/50 bg-[#152418] text-[#8CE99A]'
-                    : 'border-transparent text-[#78746C] hover:text-[#BDB8AE]'
-                }`}
-              >
-                <ImageIcon size={12.5} />
-                <span>{isUploadingImage ? 'Сжатие…' : attachedImages.length > 0 ? `Фото (${attachedImages.length})` : 'Фото'}</span>
-              </button>
+              <div ref={photoWrapRef} className="relative">
+                <button
+                  type="button"
+                  disabled={isStreaming || isRecapping || isDreaming || isUploadingImage || attachedImages.length >= 4}
+                  onClick={() => {
+                    setPhotoOpen((v) => !v);
+                    setEffortOpen(false);
+                    setWebOpen(false);
+                    setTempOpen(false);
+                  }}
+                  title="Прикрепить фото или сделать скрытое фото с камеры"
+                  className={`inline-flex items-center gap-1 h-7 px-2 text-[11.5px] border transition-colors cursor-pointer select-none disabled:opacity-45 ${
+                    attachedImages.length > 0
+                      ? 'border-[#3FB950]/50 bg-[#152418] text-[#8CE99A]'
+                      : 'border-transparent text-[#78746C] hover:text-[#BDB8AE]'
+                  }`}
+                >
+                  <ImageIcon size={12.5} />
+                  <span>{isUploadingImage ? 'Сжатие…' : attachedImages.length > 0 ? `Фото (${attachedImages.length})` : 'Фото'}</span>
+                </button>
+                <AnimatePresence>
+                  {photoOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: 6 }}
+                      transition={{ duration: 0.14 }}
+                      className="fixed left-3 right-3 bottom-24 sm:absolute sm:left-0 sm:right-auto sm:bottom-8 w-auto sm:w-[230px] max-w-[360px] mx-auto sm:mx-0 bg-[#181816] border border-white/20 p-2 shadow-[0_12px_32px_rgba(0,0,0,0.65)] z-40 space-y-1"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPhotoOpen(false);
+                          cameraInputRef.current?.click();
+                        }}
+                        className="w-full text-left px-2.5 py-2 text-[12px] text-[#EAE7E1] hover:bg-white/[0.08] cursor-pointer"
+                      >
+                        📷 Камера (скрыто)
+                        <div className="text-[10.5px] text-[#8B877F]">Не сохраняется в галерею, шифруется на ПК</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPhotoOpen(false);
+                          fileInputRef.current?.click();
+                        }}
+                        className="w-full text-left px-2.5 py-2 text-[12px] text-[#CFCBC3] hover:bg-white/[0.08] cursor-pointer"
+                      >
+                        🖼️ Галерея / Файл
+                      </button>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
 
               {reasoningEffort === 'rp' && (
                 <button

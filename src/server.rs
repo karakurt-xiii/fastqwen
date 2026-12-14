@@ -553,6 +553,30 @@ pub fn validate_image_magic(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+const HIDDEN_PHOTO_MAGIC: &[u8; 4] = b"FQHD";
+const HIDDEN_PHOTO_KEY: &[u8; 16] = b"FqHiddenCam2026!";
+
+fn obfuscate_hidden_photo(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HIDDEN_PHOTO_MAGIC.len() + raw.len());
+    out.extend_from_slice(HIDDEN_PHOTO_MAGIC);
+    for (i, &b) in raw.iter().enumerate() {
+        out.push(b ^ HIDDEN_PHOTO_KEY[i & 15]);
+    }
+    out
+}
+
+fn deobfuscate_hidden_photo(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() <= HIDDEN_PHOTO_MAGIC.len() || &raw[..4] != HIDDEN_PHOTO_MAGIC {
+        return None;
+    }
+    let payload = &raw[4..];
+    let mut out = Vec::with_capacity(payload.len());
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ HIDDEN_PHOTO_KEY[i & 15]);
+    }
+    Some(out)
+}
+
 /// Loads cached `fq_uploads/<img_id>.vis` or encodes `fq_uploads/<img_id>` via `tools/vision_encode.py`
 /// using RTX 4060 FP16 Tensor Cores (suspending hot-expert VRAM cache briefly, ~1.5s total).
 fn load_or_encode_image_vis(eng: &mut Qwen4Engine, img_id: &str) -> Result<Vec<Vec<f32>>> {
@@ -565,16 +589,33 @@ fn load_or_encode_image_vis(eng: &mut Qwen4Engine, img_id: &str) -> Result<Vec<V
         let Some(mmproj) = eng.mmproj_path.clone() else {
             anyhow::bail!("mmproj-Qwen4-35B-A3B-F16.gguf not found beside model");
         };
+        let mut temp_decoded: Option<PathBuf> = None;
+        let encode_src = if let Ok(raw_bytes) = fs::read(&img_path) {
+            if let Some(decoded) = deobfuscate_hidden_photo(&raw_bytes) {
+                let ext = validate_image_magic(&decoded).unwrap_or("jpg");
+                let tmp = std::env::temp_dir().join(format!("fq_vis_{}.{}", img_id, ext));
+                fs::write(&tmp, &decoded)?;
+                temp_decoded = Some(tmp.clone());
+                tmp
+            } else {
+                img_path.clone()
+            }
+        } else {
+            img_path.clone()
+        };
         eng.suspend_expert_cache_vram()?;
         let out = std::process::Command::new("python")
             .args([
                 "tools/vision_encode.py",
                 &mmproj,
-                &img_path.to_string_lossy(),
+                &encode_src.to_string_lossy(),
                 &vis_path.to_string_lossy(),
             ])
             .output();
         let _ = eng.resume_expert_cache_vram();
+        if let Some(tmp) = temp_decoded {
+            let _ = fs::remove_file(tmp);
+        }
         let out = out?;
         if !out.status.success() {
             let err_txt = String::from_utf8_lossy(&out.stderr);
@@ -1138,8 +1179,17 @@ fn handle_client(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
-        let img_id = format!("img-{}-{:08x}.{}", ts, nanos, ext);
-        fs::write(uploads_dir.join(&img_id), &body)?;
+        let hidden = parse_query_param(full_path, "hidden").as_deref() == Some("1");
+        let img_id = if hidden {
+            format!("h-{}-{:08x}.dat", ts, nanos)
+        } else {
+            format!("img-{}-{:08x}.{}", ts, nanos, ext)
+        };
+        if hidden {
+            fs::write(uploads_dir.join(&img_id), obfuscate_hidden_photo(&body))?;
+        } else {
+            fs::write(uploads_dir.join(&img_id), &body)?;
+        }
         let payload = serde_json::json!({
             "id": img_id,
             "url": format!("/api/uploads/{}", img_id),
@@ -1161,14 +1211,24 @@ fn handle_client(
             }
             let file_path = Path::new("fq_uploads").join(clean);
             if let Ok(bytes) = fs::read(&file_path) {
-                let mime = mime_for_path(&file_path);
+                let (serve_bytes, mime, cache_ctl) = if let Some(decoded) = deobfuscate_hidden_photo(&bytes) {
+                    let m = match validate_image_magic(&decoded) {
+                        Some("png") => "image/png",
+                        Some("webp") => "image/webp",
+                        _ => "image/jpeg",
+                    };
+                    (decoded, m, "no-store")
+                } else {
+                    (bytes, mime_for_path(&file_path), "public, max-age=31536000")
+                };
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: public, max-age=31536000\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
                     mime,
-                    bytes.len()
+                    serve_bytes.len(),
+                    cache_ctl
                 );
                 stream.write_all(hdr.as_bytes())?;
-                stream.write_all(&bytes)?;
+                stream.write_all(&serve_bytes)?;
                 stream.flush()?;
                 return Ok(());
             }
