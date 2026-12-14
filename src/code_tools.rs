@@ -290,6 +290,9 @@ pub fn run_verify_command(root_path: &str, cmd: &str, timeout_sec: u64) -> (i32,
     command.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
     command.current_dir(root_path);
     command.env("PATH", build_cargo_path_env());
+    command.env("CI", "true");
+    command.env("npm_config_yes", "true");
+    command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
 
@@ -372,7 +375,6 @@ fn compress_string(s: &str) -> String {
         return s.to_string();
     }
     let mut head = String::new();
-    let mut tail = String::new();
     for c in s.chars() {
         if head.len() < 1800 {
             head.push(c);

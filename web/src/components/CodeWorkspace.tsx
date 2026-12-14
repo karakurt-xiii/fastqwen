@@ -185,6 +185,19 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
   const [liveContent, setLiveContent] = useState('')
   const [livePlan, setLivePlan] = useState<CodePlanStep[] | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const partialRef = useRef({
+    thinking: '',
+    content: '',
+    traces: [] as CodeToolTrace[],
+    diffs: [] as FileDiffEntry[],
+  })
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 52), 220)}px`
+  }, [inputText])
 
   /* ---- scroll ---- */
   const messagesEndRef = useRef<HTMLDivElement>(null)
@@ -372,6 +385,7 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
     setLiveDiffs([])
     setLiveContent('')
     setLivePlan(null)
+    partialRef.current = { thinking: '', content: '', traces: [], diffs: [] }
 
     const controller = new AbortController()
     abortRef.current = controller
@@ -395,26 +409,38 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
             setSession((prev) => prev ? { ...prev, plan } : prev)
           },
           onToolCall: (d) => {
-            setLiveToolTraces((prev) => [
-              ...prev,
-              { id: d.id, name: d.name, args_preview: d.args_preview, output_preview: 'Выполняется…', ok: true, duration_ms: 0 },
-            ])
+            const item: CodeToolTrace = {
+              id: d.id,
+              name: d.name,
+              args_preview: d.args_preview,
+              output_preview: 'Выполняется…',
+              ok: true,
+              duration_ms: 0,
+            }
+            partialRef.current.traces = [...partialRef.current.traces, item]
+            setLiveToolTraces(partialRef.current.traces)
           },
           onToolDone: (d) => {
-            setLiveToolTraces((prev) =>
-              prev.map((t) =>
-                t.id === d.id
-                  ? { ...t, output_preview: d.output_preview || d.summary, ok: d.ok, duration_ms: d.duration_ms }
-                  : t,
-              ),
+            partialRef.current.traces = partialRef.current.traces.map((t) =>
+              t.id === d.id
+                ? { ...t, output_preview: d.output_preview || d.summary, ok: d.ok, duration_ms: d.duration_ms }
+                : t,
             )
+            setLiveToolTraces(partialRef.current.traces)
           },
           onFileDiff: (diff) => {
-            setLiveDiffs((prev) => [...prev, diff])
+            partialRef.current.diffs = [...partialRef.current.diffs, diff]
+            setLiveDiffs(partialRef.current.diffs)
           },
           onDelta: (d) => {
-            if (d.reasoning) setLiveThinking((prev) => prev + d.reasoning)
-            if (d.content) setLiveContent((prev) => prev + d.content)
+            if (d.reasoning) {
+              partialRef.current.thinking += d.reasoning
+              setLiveThinking(partialRef.current.thinking)
+            }
+            if (d.content) {
+              partialRef.current.content += d.content
+              setLiveContent(partialRef.current.content)
+            }
             if (d.tok_s && onLiveTokS) onLiveTokS(d.tok_s)
           },
           onDone: ({ session: finalSession, tok_s }) => {
@@ -429,7 +455,34 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
         controller.signal,
       )
     } catch (e) {
-      if (!(e instanceof Error && e.name === 'AbortError')) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        const p = partialRef.current
+        if (p.content || p.thinking || p.traces.length > 0 || p.diffs.length > 0) {
+          setSession((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  messages: [
+                    ...prev.messages,
+                    {
+                      role: 'assistant',
+                      content: p.content ? `${p.content}\n\n[Остановлено пользователем]` : '[Остановлено пользователем]',
+                      thinking: p.thinking,
+                      mode: activeMode,
+                      images: [],
+                      tool_traces: p.traces,
+                      checkpoint_id: null,
+                      diffs: p.diffs,
+                      tok_s: 0,
+                      ts: Date.now(),
+                    },
+                  ],
+                }
+              : prev,
+          )
+        }
+        onToast('Выполнение остановлено')
+      } else {
         onToast(`Ошибка: ${e instanceof Error ? e.message : String(e)}`)
       }
     } finally {
@@ -884,13 +937,13 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
                       ? 'Опиши баг — режим Шерлока проверит факты, гипотезы и починит…'
                       : 'Напиши задачу (Enter — отправить, Ctrl+V — вставить скрин)…'
                 }
-                className="flex-1 resize-none rounded border border-white/[0.1] bg-[#111110] px-3 py-2 text-sm text-[#EAE7E1] placeholder-[#8B877F] outline-none focus:border-white/25"
+                className="flex-1 min-h-[52px] max-h-[220px] resize-y overflow-y-auto rounded border border-white/[0.1] bg-[#111110] px-3 py-2 text-sm text-[#EAE7E1] placeholder-[#8B877F] outline-none focus:border-white/25"
               />
               {isStreaming ? (
                 <button
                   type="button"
                   onClick={stopStreaming}
-                  className="h-10 shrink-0 rounded bg-rose-600 px-4 text-xs font-medium text-white hover:bg-rose-500 cursor-pointer"
+                  className="mb-1 h-10 shrink-0 rounded bg-rose-600 px-4 text-xs font-medium text-white hover:bg-rose-500 cursor-pointer"
                 >
                   Стоп
                 </button>
@@ -899,7 +952,7 @@ export const CodeWorkspace: React.FC<CodeWorkspaceProps> = ({ onToast, onLiveTok
                   type="button"
                   disabled={!selectedProject || !inputText.trim()}
                   onClick={() => void sendMessage(inputText.trim())}
-                  className="h-10 shrink-0 rounded bg-[#E04F26] px-4 text-xs font-medium text-[#111110] hover:bg-[#F0603A] disabled:opacity-40 cursor-pointer"
+                  className="mb-1 h-10 shrink-0 rounded bg-[#E04F26] px-4 text-xs font-medium text-[#111110] hover:bg-[#F0603A] disabled:opacity-40 cursor-pointer"
                 >
                   Отправить
                 </button>

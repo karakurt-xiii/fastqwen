@@ -3398,6 +3398,7 @@ fn handle_code_routes(
                 session.plan_approved,
             );
             let static_sys = init_prefix.static_system_block;
+            let dynamic_sys = init_prefix.dynamic_system_block;
 
             let max_ctx = eng.cfg.max_ctx;
             let max_rounds: usize = if mode == CodeMode::Plan { 8 } else { 18 };
@@ -3413,18 +3414,9 @@ fn handle_code_routes(
             let mut failed_then_passed_hint = false;
 
             for round in 0..max_rounds {
-                let dyn_blocks = build_code_system_blocks(
-                    mode,
-                    web_mode,
-                    &project,
-                    code_projects,
-                    code_wiki,
-                    &session.plan,
-                    session.plan_approved,
-                );
                 let (prompt_str, _frozen_prefix) = build_code_agent_prompt(
                     &static_sys,
-                    &dyn_blocks.dynamic_system_block,
+                    &dynamic_sys,
                     &history_before,
                     &user_text_with_vis,
                     0,
@@ -3596,6 +3588,10 @@ fn handle_code_routes(
                     full_thinking.push_str(round_thinking.trim());
                 }
                 if aborted {
+                    let (clean_partial, _) = extract_qwen4_tool_calls(&round_raw_content);
+                    if !clean_partial.trim().is_empty() {
+                        final_content = clean_partial.trim().to_string();
+                    }
                     break;
                 }
 
@@ -3607,6 +3603,7 @@ fn handle_code_routes(
 
                 let mut round_outputs: Vec<(String, String)> = Vec::new();
                 for call in &calls {
+                    let trace_id = format!("r{}_{}", round + 1, call.id);
                     let args_preview: String = serde_json::to_string(&call.arguments)
                         .unwrap_or_default()
                         .chars()
@@ -3616,7 +3613,7 @@ fn handle_code_routes(
                         stream,
                         "tool_call",
                         &serde_json::json!({
-                            "id": call.id,
+                            "id": trace_id,
                             "name": call.name,
                             "args_preview": args_preview,
                             "round": round + 1,
@@ -3657,7 +3654,7 @@ fn handle_code_routes(
                         stream,
                         "tool_done",
                         &serde_json::json!({
-                            "id": call.id,
+                            "id": trace_id,
                             "name": call.name,
                             "summary": exec_res.summary,
                             "output_preview": out_preview,
@@ -3681,7 +3678,7 @@ fn handle_code_routes(
                     }
 
                     turn_traces.push(CodeToolTrace {
-                        id: call.id.clone(),
+                        id: trace_id,
                         name: call.name.clone(),
                         args_preview,
                         output_preview: out_preview,
