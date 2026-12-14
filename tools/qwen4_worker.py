@@ -72,6 +72,16 @@ def apply_search_replace_blocks(original: str, model_output: str) -> tuple[str, 
     return updated, applied
 
 
+def sanitize_special_tokens(text: str) -> str:
+    """Prevent literal Qwen4 control tags inside context files from triggering thinking/turn splits."""
+    return (
+        text.replace("<think>", "<THINK_TAG>")
+        .replace("</think>", "</THINK_TAG>")
+        .replace("<|im_start|>", "<IM_START>")
+        .replace("<|im_end|>", "<IM_END>")
+    )
+
+
 def build_context_block(files: list[str]) -> str:
     """Read context files cleanly into stable Markdown sections for KV/GDN prefix caching."""
     parts: list[str] = []
@@ -80,7 +90,7 @@ def build_context_block(files: list[str]) -> str:
         if not p.exists():
             parts.append(f"### File: {raw_path}\n[NOT FOUND]")
             continue
-        content = p.read_text(encoding="utf-8", errors="replace")
+        content = sanitize_special_tokens(p.read_text(encoding="utf-8", errors="replace"))
         parts.append(f"### File: {raw_path}\n```\n{content}\n```")
     return "\n\n".join(parts)
 
@@ -114,7 +124,7 @@ def run_completion(
         "stream": False,
     }
     t0 = time.perf_counter()
-    res = http_json(f"{base_url}/v1/chat/completions", body, timeout=600)
+    res = http_json(f"{base_url}/v1/chat/completions", body, timeout=240)
     dt = time.perf_counter() - t0
     choice = (res.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
@@ -295,24 +305,27 @@ def cmd_batch(base_url: str, plan_path: str) -> int:
         shared_parts.append(build_context_block([str(p) for p in plan["shared_context_files"]]))
     shared_system = "\n\n".join(p for p in shared_parts if p.strip())
 
-    defaults = plan.get("defaults") or {}
+    defaults = dict(plan.get("defaults") or {})
+    for k in ("effort", "web", "temp", "top_k", "min_p", "max_tokens", "mode", "strip_fences"):
+        if k in plan and k not in defaults:
+            defaults[k] = plan[k]
     tasks = plan.get("tasks") or []
-    print(f"Running {len(tasks)} FastQwen tasks (shared prefix chars={len(shared_system)})...")
+    print(f"Running {len(tasks)} FastQwen tasks (shared prefix chars={len(shared_system)})...", flush=True)
 
     for i, task in enumerate(tasks, start=1):
-        tid = task.get("id") or f"task-{i}"
-        effort = str(task.get("effort", defaults.get("effort", "low")))
+        tid = task.get("id") or task.get("name") or f"task-{i}"
+        effort = str(task.get("effort", defaults.get("effort", "off")))
         web_mode = str(task.get("web", defaults.get("web", "off")))
-        temp = float(task.get("temp", defaults.get("temp", 0.4)))
-        top_k = int(task.get("top_k", defaults.get("top_k", 5)))
-        min_p = float(task.get("min_p", defaults.get("min_p", 0.35)))
-        max_tokens = int(task.get("max_tokens", defaults.get("max_tokens", 8192)))
+        temp = float(task.get("temp", defaults.get("temp", 0.25)))
+        top_k = int(task.get("top_k", defaults.get("top_k", 20)))
+        min_p = float(task.get("min_p", defaults.get("min_p", 0.05)))
+        max_tokens = int(task.get("max_tokens", defaults.get("max_tokens", 4096)))
         mode = str(task.get("mode", defaults.get("mode", "generate")))
         check_cmd = str(task.get("check", defaults.get("check", "")))
         retries = int(task.get("retries", defaults.get("retries", 2)))
 
         prompt = str(task.get("prompt", ""))
-        extra_files = task.get("extra_files") or []
+        extra_files = task.get("extra_files") or task.get("context_files") or []
         if extra_files:
             prompt = f"{build_context_block([str(p) for p in extra_files])}\n\n{prompt}"
 
@@ -322,13 +335,13 @@ def cmd_batch(base_url: str, plan_path: str) -> int:
         if mode == "patch":
             target = Path(str(task.get("file") or task.get("target") or ""))
             if not target.exists():
-                print(f"[{i}/{len(tasks)}] {tid}: [PATCH SKIP] file not found: {target}", file=sys.stderr)
+                print(f"[{i}/{len(tasks)}] {tid}: [PATCH SKIP] file not found: {target}", file=sys.stderr, flush=True)
                 continue
             original = target.read_text(encoding="utf-8", errors="replace")
             content, _reasoning, dt = run_completion(
                 base_url=base_url,
                 system_text=SURGICAL_SYSTEM,
-                prompt=f"### File: {target}\n```\n{original}\n```\n\nTask: {prompt}",
+                prompt=f"### File: {target}\n```\n{sanitize_special_tokens(original)}\n```\n\nTask: {prompt}",
                 effort=effort,
                 web_mode=web_mode,
                 temperature=temp,
@@ -341,11 +354,12 @@ def cmd_batch(base_url: str, plan_path: str) -> int:
                 print(
                     f"[{i}/{len(tasks)}] {tid}: [PATCH FAIL] 0 SEARCH/REPLACE blocks matched in {target} ({dt:.2f}s)",
                     file=sys.stderr,
+                    flush=True,
                 )
                 continue
             target.write_text(updated, encoding="utf-8")
             out_text = updated
-            print(f"[{i}/{len(tasks)}] {tid}: [PATCH OK] applied {applied} block(s) to {target} in {dt:.2f}s")
+            print(f"[{i}/{len(tasks)}] {tid}: [PATCH OK] applied {applied} block(s) to {target} in {dt:.2f}s", flush=True)
         else:
             content, _reasoning, dt = run_completion(
                 base_url=base_url,
@@ -358,14 +372,16 @@ def cmd_batch(base_url: str, plan_path: str) -> int:
                 min_p=min_p,
                 max_tokens=max_tokens,
             )
-            out_text = strip_outer_fences(content) if task.get("strip_fences", defaults.get("strip_fences", False)) else content
-            if task.get("out"):
-                out_path = Path(task["out"])
+            out_text = strip_outer_fences(content) if task.get("strip_fences", defaults.get("strip_fences", True)) else content
+            out_file = task.get("out") or task.get("output")
+            if out_file:
+                out_path = Path(out_file)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(out_text, encoding="utf-8")
-                print(f"[{i}/{len(tasks)}] {tid}: wrote {out_path} ({len(out_text)} chars) in {dt:.2f}s")
+                extra_info = f", reasoning={len(_reasoning)}c" if _reasoning else ""
+                print(f"[{i}/{len(tasks)}] {tid}: wrote {out_path} ({len(out_text)} chars{extra_info}) in {dt:.2f}s", flush=True)
             else:
-                print(f"\n=== [{i}/{len(tasks)}] {tid} ({dt:.2f}s) ===\n{out_text}")
+                print(f"\n=== [{i}/{len(tasks)}] {tid} ({dt:.2f}s) ===\n{out_text}", flush=True)
 
         if check_cmd:
             for attempt in range(retries + 1):

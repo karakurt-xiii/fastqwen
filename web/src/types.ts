@@ -252,3 +252,122 @@ export interface ChatDreamResponse {
   active_tokens: number;
   max_ctx: number;
 }
+
+// ============================================================================
+// FastQwen Code (Isolated Coding Agent Types)
+// ============================================================================
+export type CodeAgentMode = 'plan' | 'code' | 'sherlock';
+
+export interface CodeProject {
+  id: string;
+  name: string;
+  root_path: string;
+  verify_cmd: string;
+  full_access: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CodePlanStep {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed' | string;
+  detail?: string;
+}
+
+export interface FileDiffEntry {
+  path: string;
+  was_new: boolean;
+  added: number;
+  removed: number;
+  diff: string;
+}
+
+export interface CheckpointMeta {
+  id: string;
+  created_at: number;
+  label: string;
+  files: FileDiffEntry[];
+  rolled_back: boolean;
+}
+
+export interface CodeToolTrace {
+  id: string;
+  name: string;
+  args_preview: string;
+  output_preview: string;
+  ok: boolean;
+  duration_ms: number;
+}
+
+export interface CodeChatMsg {
+  role: 'user' | 'assistant' | string;
+  content: string;
+  thinking: string;
+  mode: string;
+  images: string[];
+  tool_traces: CodeToolTrace[];
+  checkpoint_id?: string | null;
+  diffs: FileDiffEntry[];
+  tok_s: number;
+  ts: number;
+}
+
+export interface CodeChatSummary {
+  id: string;
+  title: string;
+  updated_at: number;
+  msg_count: number;
+  plan_count: number;
+}
+
+export interface CodeChatSession {
+  id: string;
+  project_id: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  mode: string;
+  web_mode: string;
+  plan: CodePlanStep[];
+  plan_approved: boolean;
+  checkpoints: CheckpointMeta[];
+  messages: CodeChatMsg[];
+}
+
+export interface CodeWikiPageMeta {
+  scope: 'global' | 'skill' | 'project' | string;
+  slug: string;
+  title: string;
+  size_bytes: number;
+  updated_at: number;
+}
+
+export interface CodeWikiListResponse {
+  global: CodeWikiPageMeta[];
+  skills: CodeWikiPageMeta[];
+  project: CodeWikiPageMeta[];
+}
+
+export interface CodeStreamCallbacks {
+  onPlanUpdate?: (data: { plan: CodePlanStep[] }) => void;
+  onToolCall?: (data: { id: string; name: string; args_preview: string; round: number }) => void;
+  onToolDone?: (data: {
+    id: string;
+    name: string;
+    summary: string;
+    output_preview: string;
+    ok: boolean;
+    duration_ms: number;
+  }) => void;
+  onFileDiff?: (data: FileDiffEntry) => void;
+  onCheckpoint?: (data: CheckpointMeta) => void;
+  onDelta?: (data: {
+    reasoning?: string | null;
+    content?: string | null;
+    tok_s?: number;
+    round?: number;
+  }) => void;
+  onThoughtDone?: (data: { think_ms: number }) => void;
+  onDone?: (data: { session: CodeChatSession; tok_s: number; checkpoint?: CheckpointMeta | null }) => void;
+  onError?: (err: Error) => void;
+}

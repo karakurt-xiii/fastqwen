@@ -1,3 +1,13 @@
+use crate::code_agent::{
+    align_prefix_tokens_4, build_code_agent_prompt, build_code_system_blocks, CodeMode,
+    RoundToolTurn,
+};
+use crate::code_env::scan_pc_environment;
+use crate::code_tools::{execute_code_tool, run_verify_command, ToolExecContext};
+use crate::code_wiki::{
+    now_unix_ms, CheckpointStore, CodeChatMsg, CodeProjectStore, CodeToolTrace, CodeWikiStore,
+    FileDiffEntry,
+};
 use crate::engine::Qwen4Engine;
 use crate::ffi::fg_cuda_mem_info;
 use crate::mtp::MtpHead;
@@ -1061,6 +1071,8 @@ fn handle_client(
     store: &ChatStore,
     wiki: &WikiStore,
     worlds: &WorldStore,
+    code_wiki: &CodeWikiStore,
+    code_projects: &CodeProjectStore,
     web_dist: &Path,
     default_thinking: bool,
     draft_k: usize,
@@ -1215,6 +1227,23 @@ fn handle_client(
         })
         .to_string();
         return send_json(&mut stream, "200 OK", &payload);
+    }
+
+    // --- 1.6. FastQwen Code Agent Endpoints (/api/code/*) ---
+    if path.starts_with("/api/code") {
+        return handle_code_routes(
+            method,
+            full_path,
+            path,
+            &body,
+            &mut stream,
+            eng,
+            mtp_head,
+            tok,
+            code_wiki,
+            code_projects,
+            draft_k,
+        );
     }
 
     // --- 1.5. Karpathy LLM Wiki Endpoints (/api/wiki) ---
@@ -2900,6 +2929,8 @@ pub fn run_http_server(
     let store = ChatStore::open("fq_chats")?;
     let wiki = WikiStore::open("fq_wiki")?;
     let worlds = WorldStore::open("fq_worlds")?;
+    let code_wiki = CodeWikiStore::new("fq_code_wiki")?;
+    let code_projects = CodeProjectStore::new("fq_projects")?;
     let web_dist = PathBuf::from("web").join("dist");
     let bind_addr = format!("0.0.0.0:{}", port);
     let listener = TcpListener::bind(&bind_addr)?;
@@ -2929,6 +2960,8 @@ pub fn run_http_server(
                     &store,
                     &wiki,
                     &worlds,
+                    &code_wiki,
+                    &code_projects,
                     &web_dist,
                     default_thinking,
                     draft_k,
@@ -2940,6 +2973,779 @@ pub fn run_http_server(
         }
     }
     Ok(())
+}
+
+// ============================================================================
+// FastQwen Code HTTP + SSE Routes (/api/code/*)
+// ============================================================================
+fn parse_query_param(full_path: &str, key: &str) -> Option<String> {
+    let qs = full_path.split_once('?')?.1;
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(
+                    urlencoding::decode(v)
+                        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(v))
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn decode_url_seg(raw: &str) -> String {
+    urlencoding::decode(raw)
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(raw))
+        .into_owned()
+}
+
+#[derive(Deserialize, Default)]
+struct CreateCodeProjectReq {
+    name: String,
+    root_path: String,
+    #[serde(default)]
+    verify_cmd: String,
+    #[serde(default)]
+    full_access: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateCodeProjectReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    root_path: Option<String>,
+    #[serde(default)]
+    verify_cmd: Option<String>,
+    #[serde(default)]
+    full_access: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct CodeVerifyReq {
+    #[serde(default)]
+    cmd: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CodeWikiWriteReq {
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Deserialize, Default)]
+struct CreateCodeChatReq {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CodeSendReq {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    web_mode: Option<String>,
+    #[serde(default)]
+    full_access: Option<bool>,
+    #[serde(default)]
+    approve_plan: Option<bool>,
+    #[serde(default)]
+    images: Vec<String>,
+    #[serde(default)]
+    thinking: Option<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_code_routes(
+    method: &str,
+    full_path: &str,
+    path: &str,
+    body: &[u8],
+    stream: &mut TcpStream,
+    eng: &mut Qwen4Engine,
+    mut mtp_head: Option<&mut MtpHead>,
+    tok: &QwenTokenizer,
+    code_wiki: &CodeWikiStore,
+    code_projects: &CodeProjectStore,
+    draft_k: usize,
+) -> Result<()> {
+    // 1. Scan PC Environment
+    if method == "POST" && path == "/api/code/env/scan" {
+        let env_md = scan_pc_environment();
+        code_wiki.write_global_page("env_map", &env_md)?;
+        let payload = serde_json::json!({ "ok": true, "env_map": env_md }).to_string();
+        return send_json(stream, "200 OK", &payload);
+    }
+
+    // 2. Code Wiki list & CRUD (/api/code/wiki, /api/code/wiki/:scope/:slug)
+    if method == "GET" && path == "/api/code/wiki" {
+        let pid = parse_query_param(full_path, "project_id");
+        let global = code_wiki.list_global_pages().unwrap_or_default();
+        let skills = code_wiki.list_skills().unwrap_or_default();
+        let project = pid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|p| code_projects.list_project_wiki(p).ok())
+            .unwrap_or_default();
+        let payload = serde_json::json!({
+            "global": global,
+            "skills": skills,
+            "project": project,
+        })
+        .to_string();
+        return send_json(stream, "200 OK", &payload);
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/code/wiki/") {
+        if let Some((raw_scope, raw_slug)) = rest.split_once('/') {
+            let scope = decode_url_seg(raw_scope);
+            let slug = decode_url_seg(raw_slug);
+            let pid = parse_query_param(full_path, "project_id");
+            if method == "GET" {
+                let res = match scope.as_str() {
+                    "global" => code_wiki.read_global_page(&slug),
+                    "skill" | "skills" => code_wiki.read_skill(&slug),
+                    "project" => match pid.as_deref() {
+                        Some(p) if !p.is_empty() => code_projects.read_project_wiki(p, &slug),
+                        _ => Err(anyhow::anyhow!("project_id query param required")),
+                    },
+                    _ => Err(anyhow::anyhow!("invalid scope")),
+                };
+                return match res {
+                    Ok(content) => send_json(
+                        stream,
+                        "200 OK",
+                        &serde_json::json!({ "scope": scope, "slug": slug, "content": content }).to_string(),
+                    ),
+                    Err(e) => send_json(
+                        stream,
+                        "404 Not Found",
+                        &serde_json::json!({ "error": e.to_string() }).to_string(),
+                    ),
+                };
+            }
+            if method == "PUT" {
+                let req: CodeWikiWriteReq = serde_json::from_slice(body).unwrap_or_default();
+                let res = match scope.as_str() {
+                    "global" => code_wiki.write_global_page(&slug, &req.content),
+                    "skill" | "skills" => code_wiki.write_skill(&slug, &req.content),
+                    "project" => match pid.as_deref() {
+                        Some(p) if !p.is_empty() => code_projects.write_project_wiki(p, &slug, &req.content),
+                        _ => Err(anyhow::anyhow!("project_id query param required")),
+                    },
+                    _ => Err(anyhow::anyhow!("invalid scope")),
+                };
+                return match res {
+                    Ok(()) => send_json(stream, "200 OK", r#"{"ok":true}"#),
+                    Err(e) => send_json(
+                        stream,
+                        "400 Bad Request",
+                        &serde_json::json!({ "error": e.to_string() }).to_string(),
+                    ),
+                };
+            }
+            if method == "DELETE" {
+                let res = match scope.as_str() {
+                    "global" => code_wiki.delete_global_page(&slug),
+                    "skill" | "skills" => code_wiki.delete_skill(&slug),
+                    "project" => match pid.as_deref() {
+                        Some(p) if !p.is_empty() => code_projects.delete_project_wiki(p, &slug),
+                        _ => Err(anyhow::anyhow!("project_id query param required")),
+                    },
+                    _ => Err(anyhow::anyhow!("invalid scope")),
+                };
+                return match res {
+                    Ok(()) => send_json(stream, "200 OK", r#"{"ok":true}"#),
+                    Err(e) => send_json(
+                        stream,
+                        "400 Bad Request",
+                        &serde_json::json!({ "error": e.to_string() }).to_string(),
+                    ),
+                };
+            }
+        }
+    }
+
+    // 3. Projects CRUD (/api/code/projects)
+    if method == "GET" && path == "/api/code/projects" {
+        let projects = code_projects.list_projects().unwrap_or_default();
+        return send_json(stream, "200 OK", &serde_json::json!({ "projects": projects }).to_string());
+    }
+
+    if method == "POST" && path == "/api/code/projects" {
+        let req: CreateCodeProjectReq = serde_json::from_slice(body)?;
+        if req.name.trim().is_empty() || req.root_path.trim().is_empty() {
+            return send_json(stream, "400 Bad Request", r#"{"error":"name and root_path are required"}"#);
+        }
+        return match code_projects.create_project(
+            req.name.trim(),
+            req.root_path.trim(),
+            req.verify_cmd.trim(),
+            req.full_access,
+        ) {
+            Ok(project) => send_json(stream, "200 OK", &serde_json::json!({ "project": project }).to_string()),
+            Err(e) => send_json(stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() }).to_string()),
+        };
+    }
+
+    // 4. Per-project subroutes (/api/code/projects/:pid/...)
+    if let Some(rest) = path.strip_prefix("/api/code/projects/") {
+        let segs: Vec<String> = rest.split('/').filter(|s| !s.is_empty()).map(decode_url_seg).collect();
+        if segs.is_empty() {
+            return send_json(stream, "404 Not Found", r#"{"error":"missing project id"}"#);
+        }
+        let pid = &segs[0];
+
+        if segs.len() == 1 {
+            if method == "PATCH" {
+                let req: UpdateCodeProjectReq = serde_json::from_slice(body).unwrap_or_default();
+                let cur = match code_projects.get_project(pid) {
+                    Ok(p) => p,
+                    Err(e) => return send_json(stream, "404 Not Found", &serde_json::json!({ "error": e.to_string() }).to_string()),
+                };
+                let new_name = req.name.unwrap_or(cur.name);
+                let new_root = req.root_path.unwrap_or(cur.root_path);
+                let new_verify = req.verify_cmd.unwrap_or(cur.verify_cmd);
+                let new_full = req.full_access.unwrap_or(cur.full_access);
+                return match code_projects.update_project(pid, &new_name, &new_root, &new_verify, new_full) {
+                    Ok(project) => send_json(stream, "200 OK", &serde_json::json!({ "project": project }).to_string()),
+                    Err(e) => send_json(stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() }).to_string()),
+                };
+            }
+            if method == "DELETE" {
+                return match code_projects.delete_project(pid) {
+                    Ok(()) => send_json(stream, "200 OK", r#"{"ok":true}"#),
+                    Err(e) => send_json(stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() }).to_string()),
+                };
+            }
+        }
+
+        if segs.len() == 2 && segs[1] == "reindex" && method == "POST" {
+            return match code_projects.reindex_project(pid) {
+                Ok(code_map) => send_json(
+                    stream,
+                    "200 OK",
+                    &serde_json::json!({ "ok": true, "chars": code_map.len(), "code_map": code_map }).to_string(),
+                ),
+                Err(e) => send_json(stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() }).to_string()),
+            };
+        }
+
+        if segs.len() == 2 && segs[1] == "verify" && method == "POST" {
+            let req: CodeVerifyReq = serde_json::from_slice(body).unwrap_or_default();
+            let proj = match code_projects.get_project(pid) {
+                Ok(p) => p,
+                Err(e) => return send_json(stream, "404 Not Found", &serde_json::json!({ "error": e.to_string() }).to_string()),
+            };
+            let cmd = req
+                .cmd
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| proj.verify_cmd.clone());
+            if cmd.trim().is_empty() {
+                return send_json(stream, "400 Bad Request", r#"{"error":"verify_cmd is empty"}"#);
+            }
+            let (exit_code, output) = run_verify_command(&proj.root_path, &cmd, 120);
+            return send_json(
+                stream,
+                "200 OK",
+                &serde_json::json!({ "exit_code": exit_code, "ok": exit_code == 0, "output": output }).to_string(),
+            );
+        }
+
+        // Chats under project: /api/code/projects/:pid/chats
+        if segs.len() == 2 && segs[1] == "chats" {
+            if method == "GET" {
+                let chats = code_projects.list_chats(pid).unwrap_or_default();
+                return send_json(stream, "200 OK", &serde_json::json!({ "chats": chats }).to_string());
+            }
+            if method == "POST" {
+                let req: CreateCodeChatReq = serde_json::from_slice(body).unwrap_or_default();
+                return match code_projects.create_chat(pid, req.title.as_deref()) {
+                    Ok(session) => send_json(stream, "200 OK", &serde_json::json!({ "session": session }).to_string()),
+                    Err(e) => send_json(stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() }).to_string()),
+                };
+            }
+        }
+
+        // Single chat: /api/code/projects/:pid/chats/:cid
+        if segs.len() == 3 && segs[1] == "chats" {
+            let cid = &segs[2];
+            if method == "GET" {
+                return match code_projects.load_chat(pid, cid) {
+                    Ok(session) => send_json(stream, "200 OK", &serde_json::json!({ "session": session }).to_string()),
+                    Err(e) => send_json(stream, "404 Not Found", &serde_json::json!({ "error": e.to_string() }).to_string()),
+                };
+            }
+            if method == "DELETE" {
+                return match code_projects.delete_chat(pid, cid) {
+                    Ok(()) => send_json(stream, "200 OK", r#"{"ok":true}"#),
+                    Err(e) => send_json(stream, "400 Bad Request", &serde_json::json!({ "error": e.to_string() }).to_string()),
+                };
+            }
+        }
+
+        // Rollback checkpoint: /api/code/projects/:pid/chats/:cid/rollback/:cp_id
+        if segs.len() == 5 && segs[1] == "chats" && segs[3] == "rollback" && method == "POST" {
+            let cid = &segs[2];
+            let cp_id = &segs[4];
+            let proj_dir = code_projects.project_dir(pid);
+            return match CheckpointStore::rollback(&proj_dir, cp_id) {
+                Ok(restored) => {
+                    let mut session = code_projects.load_chat(pid, cid)?;
+                    for cp in &mut session.checkpoints {
+                        if cp.id == *cp_id {
+                            cp.rolled_back = true;
+                        }
+                    }
+                    session.updated_at = now_unix_ms();
+                    code_projects.save_chat(&session)?;
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &serde_json::json!({ "ok": true, "restored": restored, "session": session }).to_string(),
+                    )
+                }
+                Err(e) => send_json(
+                    stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "error": e.to_string() }).to_string(),
+                ),
+            };
+        }
+
+        // SSE Agent Loop: /api/code/projects/:pid/chats/:cid/send
+        if segs.len() == 4 && segs[1] == "chats" && segs[3] == "send" && method == "POST" {
+            let cid = &segs[2];
+            let req: CodeSendReq = serde_json::from_slice(body)?;
+            let project = match code_projects.get_project(pid) {
+                Ok(p) => p,
+                Err(e) => return send_json(stream, "404 Not Found", &serde_json::json!({ "error": e.to_string() }).to_string()),
+            };
+            let mut session = match code_projects.load_chat(pid, cid) {
+                Ok(s) => s,
+                Err(e) => return send_json(stream, "404 Not Found", &serde_json::json!({ "error": e.to_string() }).to_string()),
+            };
+
+            let mode = CodeMode::parse(req.mode.as_deref().or(Some(session.mode.as_str())));
+            let web_mode = WebMode::parse(req.web_mode.as_deref().or(Some(session.web_mode.as_str())));
+            let full_access = req.full_access.unwrap_or(project.full_access);
+            let thinking = req.thinking.unwrap_or(true);
+
+            session.mode = mode.as_str().to_string();
+            session.web_mode = web_mode.as_str().to_string();
+            if req.approve_plan.unwrap_or(false) {
+                session.plan_approved = true;
+            }
+            if session.messages.is_empty() && !req.content.trim().is_empty() {
+                let auto_title: String = req.content.trim().chars().take(48).collect();
+                session.title = auto_title;
+            }
+
+            let history_before = session.messages.clone();
+            session.messages.push(CodeChatMsg {
+                role: "user".to_string(),
+                content: req.content.clone(),
+                thinking: String::new(),
+                mode: mode.as_str().to_string(),
+                images: req.images.clone(),
+                tool_traces: Vec::new(),
+                checkpoint_id: None,
+                diffs: Vec::new(),
+                tok_s: 0.0,
+                ts: now_unix_ms(),
+            });
+            session.updated_at = now_unix_ms();
+            let _ = code_projects.save_chat(&session);
+
+            // Encode attached vision images (reusing FastQwen mmproj encoder!)
+            let mut vis_queue: Vec<Vec<f32>> = Vec::new();
+            let mut user_text_with_vis = String::new();
+            for img_id in &req.images {
+                match load_or_encode_image_vis(eng, img_id) {
+                    Ok(vecs) => {
+                        let n = vecs.len();
+                        user_text_with_vis.push_str("<|vision_start|>");
+                        for _ in 0..n {
+                            user_text_with_vis.push_str("<|image_pad|>");
+                        }
+                        user_text_with_vis.push_str("<|vision_end|>\n");
+                        vis_queue.extend(vecs);
+                    }
+                    Err(e) => {
+                        user_text_with_vis.push_str(&format!("[Vision error {}: {}]\n", img_id, e));
+                    }
+                }
+            }
+            user_text_with_vis.push_str(&req.content);
+
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            stream.write_all(hdr.as_bytes())?;
+
+            let proj_dir = code_projects.project_dir(pid);
+            let label: String = req.content.trim().chars().take(60).collect();
+            let mut checkpoint = CheckpointStore::begin(&proj_dir, &label)?;
+
+            let init_prefix = build_code_system_blocks(
+                mode,
+                web_mode,
+                &project,
+                code_projects,
+                code_wiki,
+                &session.plan,
+                session.plan_approved,
+            );
+            let static_sys = init_prefix.static_system_block;
+
+            let max_ctx = eng.cfg.max_ctx;
+            let max_rounds: usize = if mode == CodeMode::Plan { 8 } else { 18 };
+            let mut rounds: Vec<RoundToolTurn> = Vec::new();
+            let mut turn_traces: Vec<CodeToolTrace> = Vec::new();
+            let mut turn_diffs: Vec<FileDiffEntry> = Vec::new();
+            let mut full_thinking = String::new();
+            let mut final_content = String::new();
+            let mut total_gen_tokens: usize = 0;
+            let mut total_decode_secs: f64 = 0.0;
+            let mut aborted = false;
+            let mut had_shell_failure = false;
+            let mut failed_then_passed_hint = false;
+
+            for round in 0..max_rounds {
+                let dyn_blocks = build_code_system_blocks(
+                    mode,
+                    web_mode,
+                    &project,
+                    code_projects,
+                    code_wiki,
+                    &session.plan,
+                    session.plan_approved,
+                );
+                let (prompt_str, _frozen_prefix) = build_code_agent_prompt(
+                    &static_sys,
+                    &dyn_blocks.dynamic_system_block,
+                    &history_before,
+                    &user_text_with_vis,
+                    0,
+                    &rounds,
+                    thinking,
+                    failed_then_passed_hint,
+                );
+                failed_then_passed_hint = false;
+
+                let prompt_ids = tok.encode(&prompt_str, false);
+                let limit = max_ctx.saturating_sub(256);
+                let prompt_vec = if prompt_ids.len() > limit {
+                    let sys_end_pos = prompt_ids
+                        .iter()
+                        .position(|&id| id == tok.im_end_id)
+                        .map(|i| (i + 2).min(prompt_ids.len()))
+                        .unwrap_or(0);
+                    let keep_sys = sys_end_pos.min(limit / 2);
+                    let tail_budget = limit.saturating_sub(keep_sys);
+                    let mut v = Vec::with_capacity(keep_sys + tail_budget);
+                    v.extend_from_slice(&prompt_ids[..keep_sys]);
+                    v.extend_from_slice(&prompt_ids[prompt_ids.len().saturating_sub(tail_budget)..]);
+                    v
+                } else {
+                    prompt_ids
+                };
+                let prompt_slice = &prompt_vec[..];
+                let max_gen = 8192usize.min(max_ctx.saturating_sub(prompt_slice.len() + 2));
+                if max_gen < 32 {
+                    break;
+                }
+
+                eng.vis_overrides.clear();
+                if !vis_queue.is_empty() {
+                    if let Some(&pad_id) = tok.token_to_id.get("<|image_pad|>") {
+                        let mut vi = 0usize;
+                        for (pos_idx, &tid) in prompt_slice.iter().enumerate() {
+                            if tid == pad_id && vi < vis_queue.len() {
+                                eng.vis_overrides.insert(pos_idx, vis_queue[vi].clone());
+                                vi += 1;
+                            }
+                        }
+                        if !eng.vis_overrides.is_empty() && round == 0 {
+                            eng.invalidate_prefix_cache();
+                        }
+                    }
+                }
+
+                let save_prefix_at = align_prefix_tokens_4(prompt_slice.len().saturating_sub(4));
+                let (next_tok, _) = eng.prefill_cached_with_prefix_save(
+                    prompt_slice,
+                    mtp_head.as_deref_mut(),
+                    save_prefix_at,
+                )?;
+                eng.vis_overrides.clear();
+
+                let mut utf8_buf: Vec<u8> = Vec::new();
+                let mut round_raw_content = String::new();
+                let mut round_thinking = String::new();
+                let mut in_thought = thinking;
+                let mut in_tool_call = false;
+                let mut trim_leading_nl = true;
+                let think_start = Instant::now();
+                let mut thought_done_sent = !thinking;
+                let t_round_dec = Instant::now();
+                let think_budget = if thinking { Some(4096usize) } else { None };
+                let temp = if mode == CodeMode::Sherlock { 0.45 } else { 0.30 };
+
+                let (round_gen, _) = run_generation_loop(
+                    eng,
+                    mtp_head.as_deref_mut(),
+                    tok,
+                    next_tok,
+                    prompt_slice.len(),
+                    max_gen,
+                    max_ctx,
+                    temp,
+                    10,
+                    0.20,
+                    draft_k,
+                    think_budget,
+                    |tid, cur_gen, _| {
+                        if tid == tok.think_start_id {
+                            in_thought = true;
+                            trim_leading_nl = true;
+                            return true;
+                        }
+                        if tid == tok.think_end_id {
+                            in_thought = false;
+                            trim_leading_nl = true;
+                            utf8_buf.clear();
+                            if !thought_done_sent {
+                                thought_done_sent = true;
+                                let ms = think_start.elapsed().as_millis() as u64;
+                                if !send_sse_event(
+                                    stream,
+                                    "thought_done",
+                                    &serde_json::json!({ "think_ms": ms }).to_string(),
+                                ) {
+                                    aborted = true;
+                                    return false;
+                                }
+                            }
+                            return true;
+                        }
+                        if tid == tok.tool_call_start_id {
+                            in_thought = false;
+                            in_tool_call = true;
+                            round_raw_content.push_str("<tool_call>");
+                            utf8_buf.clear();
+                            return true;
+                        }
+                        if tid == tok.tool_call_end_id {
+                            in_tool_call = false;
+                            round_raw_content.push_str("</tool_call>");
+                            utf8_buf.clear();
+                            return true;
+                        }
+                        utf8_buf.extend_from_slice(&tok.decode_token_bytes(tid));
+                        if let Ok(s) = std::str::from_utf8(&utf8_buf) {
+                            let mut piece = s.to_string();
+                            utf8_buf.clear();
+                            if trim_leading_nl && !in_tool_call {
+                                let trimmed = piece.trim_start_matches('\n');
+                                if trimmed.is_empty() {
+                                    return true;
+                                }
+                                piece = trimmed.to_string();
+                                trim_leading_nl = false;
+                            }
+                            if in_tool_call {
+                                round_raw_content.push_str(&piece);
+                                return true;
+                            }
+                            let el = (total_decode_secs + t_round_dec.elapsed().as_secs_f64()).max(1e-4);
+                            let live_ts = (((total_gen_tokens + cur_gen) as f64 / el) * 10.0).round() / 10.0;
+                            if in_thought {
+                                round_thinking.push_str(&piece);
+                                if !send_sse_event(
+                                    stream,
+                                    "delta",
+                                    &serde_json::json!({ "reasoning": piece, "tok_s": live_ts, "round": round + 1 }).to_string(),
+                                ) {
+                                    aborted = true;
+                                    return false;
+                                }
+                            } else {
+                                round_raw_content.push_str(&piece);
+                                if !send_sse_event(
+                                    stream,
+                                    "delta",
+                                    &serde_json::json!({ "content": piece, "tok_s": live_ts, "round": round + 1 }).to_string(),
+                                ) {
+                                    aborted = true;
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    },
+                );
+
+                total_gen_tokens += round_gen;
+                total_decode_secs += t_round_dec.elapsed().as_secs_f64();
+                if !round_thinking.trim().is_empty() {
+                    if !full_thinking.is_empty() {
+                        full_thinking.push_str("\n---\n");
+                    }
+                    full_thinking.push_str(round_thinking.trim());
+                }
+                if aborted {
+                    break;
+                }
+
+                let (clean_text, calls) = extract_qwen4_tool_calls(&round_raw_content);
+                if calls.is_empty() {
+                    final_content = clean_text.trim().to_string();
+                    break;
+                }
+
+                let mut round_outputs: Vec<(String, String)> = Vec::new();
+                for call in &calls {
+                    let args_preview: String = serde_json::to_string(&call.arguments)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(180)
+                        .collect();
+                    if !send_sse_event(
+                        stream,
+                        "tool_call",
+                        &serde_json::json!({
+                            "id": call.id,
+                            "name": call.name,
+                            "args_preview": args_preview,
+                            "round": round + 1,
+                        })
+                        .to_string(),
+                    ) {
+                        aborted = true;
+                        break;
+                    }
+
+                    let t_tool = Instant::now();
+                    let exec_res = {
+                        let mut ctx = ToolExecContext {
+                            project: &project,
+                            projects: code_projects,
+                            wiki: code_wiki,
+                            checkpoint: &mut checkpoint,
+                            plan: &mut session.plan,
+                            plan_only: mode == CodeMode::Plan,
+                            web_mode,
+                            full_access,
+                        };
+                        execute_code_tool(call, &mut ctx)
+                    };
+                    let dur_ms = t_tool.elapsed().as_millis() as u64;
+                    let out_preview: String = exec_res.output.chars().take(1200).collect();
+
+                    if let Some(code) = exec_res.shell_exit_code {
+                        if code != 0 {
+                            had_shell_failure = true;
+                        } else if had_shell_failure {
+                            failed_then_passed_hint = true;
+                            had_shell_failure = false;
+                        }
+                    }
+
+                    let _ = send_sse_event(
+                        stream,
+                        "tool_done",
+                        &serde_json::json!({
+                            "id": call.id,
+                            "name": call.name,
+                            "summary": exec_res.summary,
+                            "output_preview": out_preview,
+                            "ok": exec_res.ok,
+                            "duration_ms": dur_ms,
+                        })
+                        .to_string(),
+                    );
+
+                    if let Some(diff) = exec_res.diff {
+                        let _ = send_sse_event(stream, "file_diff", &serde_json::to_string(&diff)?);
+                        turn_diffs.push(diff);
+                    }
+                    if exec_res.plan_changed {
+                        let _ = send_sse_event(
+                            stream,
+                            "plan_update",
+                            &serde_json::json!({ "plan": session.plan }).to_string(),
+                        );
+                        let _ = code_projects.save_chat(&session);
+                    }
+
+                    turn_traces.push(CodeToolTrace {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        args_preview,
+                        output_preview: out_preview,
+                        ok: exec_res.ok,
+                        duration_ms: dur_ms,
+                    });
+                    round_outputs.push((call.name.clone(), exec_res.output));
+                }
+
+                if aborted {
+                    break;
+                }
+                rounds.push(RoundToolTurn {
+                    assistant_raw: round_raw_content,
+                    tool_outputs: round_outputs,
+                });
+                if round + 1 == max_rounds {
+                    final_content = clean_text.trim().to_string();
+                }
+            }
+
+            let cp_meta = checkpoint.finalize()?;
+            let cp_id_opt = cp_meta.as_ref().map(|m| m.id.clone());
+            if let Some(ref cp) = cp_meta {
+                let _ = send_sse_event(stream, "checkpoint", &serde_json::to_string(cp)?);
+                session.checkpoints.push(cp.clone());
+            }
+
+            let avg_tok_s = if total_decode_secs > 1e-4 {
+                ((total_gen_tokens as f64 / total_decode_secs) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+
+            session.messages.push(CodeChatMsg {
+                role: "assistant".to_string(),
+                content: final_content,
+                thinking: full_thinking,
+                mode: mode.as_str().to_string(),
+                images: Vec::new(),
+                tool_traces: turn_traces,
+                checkpoint_id: cp_id_opt,
+                diffs: turn_diffs,
+                tok_s: avg_tok_s,
+                ts: now_unix_ms(),
+            });
+            session.updated_at = now_unix_ms();
+            let _ = code_projects.save_chat(&session);
+
+            let _ = send_sse_event(
+                stream,
+                "done",
+                &serde_json::json!({
+                    "session": session,
+                    "tok_s": avg_tok_s,
+                    "checkpoint": cp_meta,
+                })
+                .to_string(),
+            );
+            return Ok(());
+        }
+    }
+
+    send_json(stream, "404 Not Found", r#"{"error":"unknown /api/code endpoint"}"#)
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import Lenis from 'lenis';
 import { api } from './api';
 import { ChatSidebar } from './components/ChatSidebar';
+import { CodeWorkspace } from './components/CodeWorkspace';
 import { CommandDeck, type AttachedImage } from './components/CommandDeck';
 import { FgMarkIcon } from './components/Icons';
 import { MemoryRack } from './components/MemoryRack';
@@ -30,6 +31,7 @@ const STARTER_PROMPTS = [
 ];
 
 export function App() {
+  const [workspaceTab, setWorkspaceTab] = useState<'chat' | 'code'>('chat');
   const [chats, setChats] = useState<ChatSummaryItem[]>([]);
   const [session, setSession] = useState<ChatSession | null>(null);
   const [activeTokens, setActiveTokens] = useState(0);
@@ -1039,6 +1041,12 @@ export function App() {
     <div className="h-[100dvh] w-full flex flex-col bg-[#111110] text-[#EAE7E1] overflow-hidden">
       {/* Minimal Header */}
       <TelemetryBar
+        workspaceTab={workspaceTab}
+        onChangeWorkspaceTab={(tab) => {
+          setWorkspaceTab(tab);
+          setSidebarOpen(false);
+          setRackOpen(false);
+        }}
         title={session?.title ?? 'Новый чат'}
         onRenameTitle={(t) => handleUpdateSession({ title: t })}
         activeTokens={activeTokens}
@@ -1078,6 +1086,11 @@ export function App() {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {workspaceTab === 'code' ? (
+          <CodeWorkspace onToast={showToast} onLiveTokS={setLiveTokS} />
+        ) : (
+        <>
 
         {/* Full-canvas backdrop (covers composer too!) when any drawer is open */}
         <AnimatePresence>
@@ -1323,6 +1336,8 @@ export function App() {
             onJumpBottom={() => scrollToBottom(true)}
           />
         </main>
+        </>
+        )}
       </div>
     </div>
   );

@@ -327,4 +327,181 @@ export const api = {
       throw err;
     }
   },
+
+  code: {
+    listProjects: () => jsonReq<{ projects: import('./types').CodeProject[] }>('/api/code/projects'),
+
+    createProject: (payload: {
+      name: string;
+      root_path: string;
+      verify_cmd?: string;
+      full_access?: boolean;
+    }) =>
+      jsonReq<{ project: import('./types').CodeProject }>('/api/code/projects', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+
+    updateProject: (
+      pid: string,
+      payload: Partial<{ name: string; root_path: string; verify_cmd: string; full_access: boolean }>,
+    ) =>
+      jsonReq<{ project: import('./types').CodeProject }>(`/api/code/projects/${encodeURIComponent(pid)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
+
+    deleteProject: (pid: string) =>
+      jsonReq<{ ok: boolean }>(`/api/code/projects/${encodeURIComponent(pid)}`, { method: 'DELETE' }),
+
+    reindexProject: (pid: string) =>
+      jsonReq<{ ok: boolean; chars: number; code_map: string }>(
+        `/api/code/projects/${encodeURIComponent(pid)}/reindex`,
+        { method: 'POST', body: '{}' },
+      ),
+
+    verifyProject: (pid: string, cmd?: string) =>
+      jsonReq<{ exit_code: number; ok: boolean; output: string }>(
+        `/api/code/projects/${encodeURIComponent(pid)}/verify`,
+        { method: 'POST', body: JSON.stringify({ cmd: cmd ?? null }) },
+      ),
+
+    scanEnv: () =>
+      jsonReq<{ ok: boolean; env_map: string }>('/api/code/env/scan', {
+        method: 'POST',
+        body: '{}',
+      }),
+
+    listWiki: (pid?: string | null) =>
+      jsonReq<import('./types').CodeWikiListResponse>(
+        pid ? `/api/code/wiki?project_id=${encodeURIComponent(pid)}` : '/api/code/wiki',
+      ),
+
+    readWiki: (scope: string, slug: string, pid?: string | null) =>
+      jsonReq<{ scope: string; slug: string; content: string }>(
+        `/api/code/wiki/${encodeURIComponent(scope)}/${encodeURIComponent(slug)}${
+          pid ? `?project_id=${encodeURIComponent(pid)}` : ''
+        }`,
+      ),
+
+    writeWiki: (scope: string, slug: string, content: string, pid?: string | null) =>
+      jsonReq<{ ok: boolean }>(
+        `/api/code/wiki/${encodeURIComponent(scope)}/${encodeURIComponent(slug)}${
+          pid ? `?project_id=${encodeURIComponent(pid)}` : ''
+        }`,
+        { method: 'PUT', body: JSON.stringify({ content }) },
+      ),
+
+    deleteWiki: (scope: string, slug: string, pid?: string | null) =>
+      jsonReq<{ ok: boolean }>(
+        `/api/code/wiki/${encodeURIComponent(scope)}/${encodeURIComponent(slug)}${
+          pid ? `?project_id=${encodeURIComponent(pid)}` : ''
+        }`,
+        { method: 'DELETE' },
+      ),
+
+    listChats: (pid: string) =>
+      jsonReq<{ chats: import('./types').CodeChatSummary[] }>(
+        `/api/code/projects/${encodeURIComponent(pid)}/chats`,
+      ),
+
+    createChat: (pid: string, title?: string) =>
+      jsonReq<{ session: import('./types').CodeChatSession }>(
+        `/api/code/projects/${encodeURIComponent(pid)}/chats`,
+        { method: 'POST', body: JSON.stringify({ title: title ?? null }) },
+      ),
+
+    getChat: (pid: string, cid: string) =>
+      jsonReq<{ session: import('./types').CodeChatSession }>(
+        `/api/code/projects/${encodeURIComponent(pid)}/chats/${encodeURIComponent(cid)}`,
+      ),
+
+    deleteChat: (pid: string, cid: string) =>
+      jsonReq<{ ok: boolean }>(
+        `/api/code/projects/${encodeURIComponent(pid)}/chats/${encodeURIComponent(cid)}`,
+        { method: 'DELETE' },
+      ),
+
+    rollbackCheckpoint: (pid: string, cid: string, cpId: string) =>
+      jsonReq<{ ok: boolean; restored: string[]; session: import('./types').CodeChatSession }>(
+        `/api/code/projects/${encodeURIComponent(pid)}/chats/${encodeURIComponent(cid)}/rollback/${encodeURIComponent(cpId)}`,
+        { method: 'POST', body: '{}' },
+      ),
+
+    async sendStream(
+      pid: string,
+      cid: string,
+      payload: {
+        content: string;
+        mode: import('./types').CodeAgentMode;
+        web_mode: import('./types').WebMode;
+        full_access: boolean;
+        approve_plan?: boolean;
+        images?: string[];
+        thinking?: boolean;
+      },
+      callbacks: import('./types').CodeStreamCallbacks,
+      signal: AbortSignal,
+    ): Promise<void> {
+      const res = await fetch(
+        `/api/code/projects/${encodeURIComponent(pid)}/chats/${encodeURIComponent(cid)}/send`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal,
+        },
+      );
+      if (!res.ok || !res.body) {
+        const txt = await res.text().catch(() => res.statusText);
+        throw new Error(`Code stream HTTP ${res.status}: ${txt}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      const dispatch = (block: string) => {
+        let ev = 'message';
+        const lines: string[] = [];
+        for (const raw of block.split(/\r?\n/)) {
+          if (raw.startsWith('event:')) ev = raw.slice(6).trim();
+          else if (raw.startsWith('data:')) lines.push(raw.slice(5).trim());
+        }
+        if (lines.length === 0) return;
+        try {
+          const parsed = JSON.parse(lines.join('\n'));
+          if (ev === 'plan_update') callbacks.onPlanUpdate?.(parsed);
+          else if (ev === 'tool_call') callbacks.onToolCall?.(parsed);
+          else if (ev === 'tool_done') callbacks.onToolDone?.(parsed);
+          else if (ev === 'file_diff') callbacks.onFileDiff?.(parsed);
+          else if (ev === 'checkpoint') callbacks.onCheckpoint?.(parsed);
+          else if (ev === 'delta') callbacks.onDelta?.(parsed);
+          else if (ev === 'thought_done') callbacks.onThoughtDone?.(parsed);
+          else if (ev === 'done') callbacks.onDone?.(parsed);
+          else if (ev === 'error') callbacks.onError?.(new Error(parsed.error || 'Agent error'));
+        } catch {
+          // ignore partial fragment
+        }
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buffer.indexOf('\n\n')) !== -1) {
+            const chunk = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            if (chunk.trim()) dispatch(chunk);
+          }
+        }
+        if (buffer.trim()) dispatch(buffer);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+        callbacks.onError?.(err as Error);
+        throw err;
+      } finally {
+        reader.releaseLock();
+      }
+    },
+  },
 };

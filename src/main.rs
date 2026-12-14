@@ -1,4 +1,8 @@
 mod cache;
+mod code_agent;
+mod code_env;
+mod code_tools;
+mod code_wiki;
 mod dflash2;
 mod engine;
 mod engram;
