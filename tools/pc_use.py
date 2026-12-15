@@ -341,7 +341,7 @@ def cmd_capture_ocr(out_jpg, out_json, monitor_idx=0):
     elements = []
 
     is_target_chrome = ("chrome" in fg_name.lower() or "chrome_widgetwin" in win_cls.lower()) and ("fq-chat" not in fg_name.lower())
-    snap = chrome_cdp.snapshot_active_tab(fg_name, max_refs=35) if (is_target_chrome and chrome_cdp.is_cdp_open()) else None
+    snap = chrome_cdp.snapshot_active_tab(fg_name, max_refs=48) if (is_target_chrome and chrome_cdp.is_cdp_open()) else None
 
     if snap and (len(snap.get("refs") or []) > 0 or len(snap.get("body_preview") or "") > 40):
         mode = "chrome_cdp"

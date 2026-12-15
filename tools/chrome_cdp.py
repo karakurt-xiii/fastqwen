@@ -112,19 +112,40 @@ JS_SNAPSHOT = r"""(maxRefs) => {
     });
   }
 
-  const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
+  // Collect visible H1/H2 headings first (so opened cards/articles/modals always appear at the top of bodyPreview!)
   const seenLines = new Set();
   const bodyLines = [];
   let totalChars = 0;
-  for (const raw of rawText.split('\n')) {
-    const line = raw.replace(/\s+/g, ' ').trim();
-    if (!line || seenLines.has(line)) continue;
-    seenLines.add(line);
-    bodyLines.push(line);
-    totalChars += line.length + 1;
-    if (totalChars >= 750) break;
+  for (const h of document.querySelectorAll('h1, h2')) {
+    const txt = (h.innerText || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length < 2 || seenLines.has(txt)) continue;
+    const r = h.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    seenLines.add(txt);
+    bodyLines.push('## ' + txt);
+    totalChars += txt.length + 4;
   }
-  const bodyPreview = bodyLines.join('\n').slice(0, 750);
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length < 2 || seenLines.has(txt)) continue;
+    if (!/[A-Za-zА-Яа-яЁё0-9]/.test(txt)) continue;
+    const parent = node.parentElement;
+    if (!parent) continue;
+    const tag = parent.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || parent.closest('svg')) continue;
+    const r = parent.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    const st = window.getComputedStyle(parent);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) continue;
+    seenLines.add(txt);
+    bodyLines.push(txt);
+    totalChars += txt.length + 1;
+    if (totalChars >= 1000) break;
+  }
+  const bodyPreview = bodyLines.join('\n').slice(0, 1000);
 
   return {
     url: location.href,
@@ -363,7 +384,7 @@ def _pick_active_page(browser: Any, fg_title: str = "") -> Any:
     return candidates[-1]
 
 
-def snapshot_active_tab(fg_title: str = "", max_refs: int = 35) -> Optional[Dict[str, Any]]:
+def snapshot_active_tab(fg_title: str = "", max_refs: int = 48) -> Optional[Dict[str, Any]]:
     if not is_cdp_open():
         return None
     from playwright.sync_api import sync_playwright
