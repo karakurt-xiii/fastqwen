@@ -68,9 +68,28 @@ def get_elements(budget=1.5):
         pass
     return elements[:60]
 
+def pick_active_monitor(sct, fg_ctrl):
+    """Pick the monitor containing the active foreground window (supports 1, 2, 3+ monitors!)."""
+    mons = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
+    if fg_ctrl is not None:
+        try:
+            r = fg_ctrl.BoundingRectangle
+            if r and (r.right - r.left) > 20 and (r.bottom - r.top) > 20:
+                cx = (r.left + r.right) // 2
+                cy = (r.top + r.bottom) // 2
+                for m in mons:
+                    if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
+                        return m
+        except Exception:
+            pass
+    return mons[0]
+
+
 def cmd_capture(out_png, out_json):
+    fg = auto.GetForegroundControl()
     with mss.mss() as sct:
-        monitor = sct.monitors[1]
+        monitor = pick_active_monitor(sct, fg)
+        mon_left, mon_top = monitor["left"], monitor["top"]
         sct_img = sct.grab(monitor)
         img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
         screen_w, screen_h = img.size
@@ -93,7 +112,12 @@ def cmd_capture(out_png, out_json):
 
     for el in elements:
         l, t, r, b = el["rect"]
-        dl, dt, dr, db = int(l * scale), int(t * scale), int(r * scale), int(b * scale)
+        dl = int((l - mon_left) * scale)
+        dt = int((t - mon_top) * scale)
+        dr = int((r - mon_left) * scale)
+        db = int((b - mon_top) * scale)
+        if dr < 0 or db < 0 or dl > new_w or dt > new_h:
+            continue
         
         # Outline
         draw.rectangle([dl, dt, dr, db], outline="#E04F26", width=1)
@@ -103,7 +127,7 @@ def cmd_capture(out_png, out_json):
         text_w = draw.textlength(label, font=font)
         pill_w = text_w + 8
         pill_h = 16
-        px, py = dl, dt
+        px, py = max(0, dl), max(0, dt)
         
         draw.rounded_rectangle([px, py, px + pill_w, py + pill_h], radius=4, fill="#E04F26")
         draw.text((px + 4, py + 1), label, fill="white", font=font)
@@ -114,8 +138,9 @@ def cmd_capture(out_png, out_json):
     img_resized.save(buf, format="JPEG", quality=72)
     screen_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
-    fg = auto.GetForegroundControl()
     result = {
+        "mon_left": mon_left,
+        "mon_top": mon_top,
         "screen_w": screen_w,
         "screen_h": screen_h,
         "active_window": fg.Name if fg else "",
@@ -132,6 +157,8 @@ def cmd_act(elements_json, actions_json):
     with open(elements_json, "r", encoding="utf-8") as f:
         data = json.load(f)
     
+    mon_left = data.get("mon_left", 0)
+    mon_top = data.get("mon_top", 0)
     screen_w, screen_h = data["screen_w"], data["screen_h"]
     el_map = {el["id"]: (el["cx"], el["cy"]) for el in data["elements"]}
     
@@ -194,8 +221,8 @@ def cmd_act(elements_json, actions_json):
                     pyautogui.rightClick(cx, cy)
                     log.append(f"right_clicked [{eid}]")
             elif t == "click_xy":
-                x = int(action["x"] * screen_w / 1000)
-                y = int(action["y"] * screen_h / 1000)
+                x = mon_left + int(action["x"] * screen_w / 1000)
+                y = mon_top + int(action["y"] * screen_h / 1000)
                 pyautogui.click(x, y)
                 log.append(f"clicked_xy ({x},{y})")
             elif t == "type":
