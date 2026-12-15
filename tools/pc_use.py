@@ -68,9 +68,11 @@ def get_elements(budget=1.5):
         pass
     return elements[:60]
 
-def pick_active_monitor(sct, fg_ctrl):
-    """Pick the monitor containing the active foreground window (supports 1, 2, 3+ monitors!)."""
+def pick_active_monitor(sct, fg_ctrl, monitor_idx=0):
+    """Pick pinned monitor_idx (1..N) OR the monitor containing the active foreground window."""
     mons = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
+    if monitor_idx and 1 <= monitor_idx < len(sct.monitors):
+        return sct.monitors[monitor_idx]
     if fg_ctrl is not None:
         try:
             r = fg_ctrl.BoundingRectangle
@@ -83,6 +85,72 @@ def pick_active_monitor(sct, fg_ctrl):
         except Exception:
             pass
     return mons[0]
+
+
+def _top_window_on_monitor(monitor, fg_ctrl, monitor_idx=0):
+    """Find top visible window inside pinned monitor so Monitor 1 FQ-Chat focus never hijacks Monitor 2."""
+    if not monitor_idx or monitor_idx <= 0:
+        return fg_ctrl
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        ml, mt, mw, mh = monitor["left"], monitor["top"], monitor["width"], monitor["height"]
+        probes = [
+            (ml + mw // 2, mt + mh // 2),
+            (ml + mw // 3, mt + mh // 3),
+            (ml + 140, mt + 140),
+        ]
+        skip_cls = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+        buf = ctypes.create_unicode_buffer(128)
+        for px, py in probes:
+            hwnd = user32.WindowFromPoint(wintypes.POINT(px, py))
+            if not hwnd:
+                continue
+            root = user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT = 2
+            user32.GetClassNameW(root, buf, 128)
+            if buf.value in skip_cls:
+                continue
+            ctrl = auto.ControlFromHandle(root)
+            if ctrl:
+                return ctrl
+    except Exception:
+        pass
+    return None
+
+
+def _move_fg_window_to_monitor(bounds):
+    if not bounds:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return
+        l, t, w, h = bounds
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetWindowPos(hwnd, 0, l + 60, t + 60, min(1280, w - 80), min(820, h - 80), 0x0004 | 0x0040)
+    except Exception:
+        pass
+
+
+def cmd_monitors():
+    out = [{"id": 0, "label": "Авто (активное окно)", "is_primary": False, "left": 0, "top": 0, "w": 0, "h": 0}]
+    with mss.mss() as sct:
+        for idx, m in enumerate(sct.monitors[1:], 1):
+            prim = bool(m.get("is_primary"))
+            tag = "Основной" if prim else "Доп. экран"
+            out.append({
+                "id": idx,
+                "label": f"{tag} ({m['width']}×{m['height']})",
+                "is_primary": prim,
+                "left": int(m["left"]),
+                "top": int(m["top"]),
+                "w": int(m["width"]),
+                "h": int(m["height"]),
+            })
+    print(json.dumps({"monitors": out}, ensure_ascii=False))
 
 
 def cmd_capture(out_png, out_json):
@@ -244,17 +312,19 @@ def _run_winrt_ocr_sync(pil_img, mon_left: int, mon_top: int):
     return asyncio.run(_ocr())
 
 
-def cmd_capture_ocr(out_jpg, out_json):
+def cmd_capture_ocr(out_jpg, out_json, monitor_idx=0):
     """Hybrid 0-VRAM eyes: Chrome CDP DOM (bodyPreview + refs + hrefs) OR WinRT OCR + UIA."""
     t0 = time.perf_counter()
     fg = auto.GetForegroundControl()
-    fg_name = fg.Name if fg else ""
     with mss.mss() as sct:
-        monitor = pick_active_monitor(sct, fg)
+        monitor = pick_active_monitor(sct, fg, monitor_idx)
         mon_left, mon_top = monitor["left"], monitor["top"]
         sct_img = sct.grab(monitor)
         img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
         screen_w, screen_h = img.size
+
+    win_ctrl = _top_window_on_monitor(monitor, fg, monitor_idx)
+    fg_name = win_ctrl.Name if win_ctrl else "Рабочий стол"
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import chrome_cdp
@@ -315,7 +385,7 @@ def cmd_capture_ocr(out_jpg, out_json):
 
     # Merge UIA interactive icons (Close X, Back, Refresh, New Tab, desktop/app buttons)
     try:
-        uia_els = collect_elements(fg, mon_left, mon_top, screen_w, screen_h, max_items=30)
+        uia_els = collect_elements(win_ctrl, mon_left, mon_top, screen_w, screen_h, max_items=30) if win_ctrl else []
         next_id = len(elements) + 1
         for u in uia_els:
             if len(elements) >= 125:
@@ -375,6 +445,7 @@ def cmd_capture_ocr(out_jpg, out_json):
 
     ms = int((time.perf_counter() - t0) * 1000)
     result = {
+        "monitor_idx": int(monitor_idx),
         "mon_left": mon_left,
         "mon_top": mon_top,
         "screen_w": screen_w,
@@ -395,9 +466,11 @@ def cmd_act(elements_json, actions_json):
     with open(elements_json, "r", encoding="utf-8") as f:
         data = json.load(f)
     
+    monitor_idx = int(data.get("monitor_idx") or 0)
     mon_left = data.get("mon_left", 0)
     mon_top = data.get("mon_top", 0)
     screen_w, screen_h = data["screen_w"], data["screen_h"]
+    mon_bounds = (mon_left, mon_top, screen_w, screen_h) if monitor_idx > 0 else None
     fg_name = data.get("active_window", "")
     mode = data.get("mode", "ocr_uia")
     el_map = {el["id"]: (el["cx"], el["cy"]) for el in data["elements"]}
@@ -575,7 +648,7 @@ def cmd_act(elements_json, actions_json):
             elif t == "open_url":
                 u = str(action.get("url", ""))
                 if u:
-                    ok_cdp, msg = chrome_cdp.cdp_open_url(u)
+                    ok_cdp, msg = chrome_cdp.cdp_open_url(u, bounds=mon_bounds)
                     if ok_cdp:
                         log.append(msg)
                     else:
@@ -587,6 +660,8 @@ def cmd_act(elements_json, actions_json):
                 if app:
                     subprocess.Popen(app, shell=True)
                     time.sleep(1.2)
+                    if mon_bounds:
+                        _move_fg_window_to_monitor(mon_bounds)
                     log.append(f"opened app {app}")
             elif t == "wait":
                 sec = float(action.get("sec", 1.0))
@@ -603,8 +678,8 @@ def cmd_act(elements_json, actions_json):
                 if not p.is_absolute():
                     p = Path.home() / p
                 p.parent.mkdir(parents=True, exist_ok=True)
-                mode = "a" if action.get("append") else "w"
-                with open(p, mode, encoding="utf-8") as f:
+                f_mode = "a" if action.get("append") else "w"
+                with open(p, f_mode, encoding="utf-8") as f:
                     f.write(str(action.get("content", "")))
                 log.append(f"wrote note to {p}")
     except pyautogui.FailSafeException:
@@ -614,17 +689,20 @@ def cmd_act(elements_json, actions_json):
     print(json.dumps({"ok": True, "failsafe": False, "log": log}))
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        print("Usage: pc_use.py <capture|act> ...")
+    if len(sys.argv) < 2:
+        print("Usage: pc_use.py <monitors|capture-ocr|act> ...")
         sys.exit(1)
     
     cmd = sys.argv[1]
-    if cmd == "capture":
+    if cmd == "monitors":
+        cmd_monitors()
+    elif cmd == "capture":
         cmd_capture(sys.argv[2], sys.argv[3])
     elif cmd == "capture-fast":
         cmd_capture_fast(sys.argv[2], sys.argv[3])
     elif cmd == "capture-ocr":
-        cmd_capture_ocr(sys.argv[2], sys.argv[3])
+        m_idx = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4].isdigit() else 0
+        cmd_capture_ocr(sys.argv[2], sys.argv[3], monitor_idx=m_idx)
     elif cmd == "act":
         cmd_act(sys.argv[2], sys.argv[3])
     else:

@@ -507,17 +507,30 @@ export const api = {
   },
 
   pc: {
+    listMonitors: () =>
+      jsonReq<{
+        monitors: Array<{
+          id: number;
+          label: string;
+          is_primary: boolean;
+          left: number;
+          top: number;
+          w: number;
+          h: number;
+        }>;
+      }>('/api/pc/monitors'),
     chromeStatus: () => jsonReq<{ open: boolean; chrome_exe?: string | null }>('/api/pc/chrome/status'),
-    openChromeCdp: () =>
-      jsonReq<{ ok: boolean; port?: number; profile?: string }>('/api/pc/chrome/open', {
+    openChromeCdp: (monitor?: number) =>
+      jsonReq<{ ok: boolean; port?: number; monitor?: number; profile?: string }>('/api/pc/chrome/open', {
         method: 'POST',
-        body: '{}',
+        body: JSON.stringify({ monitor: monitor ?? 0 }),
       }),
     async runStream(
       payload: {
         task: string;
         max_steps?: number;
         thinking?: boolean;
+        monitor?: number;
         history?: { step: number; active_window: string; thought: string; action_log: string[] }[];
       },
       callbacks: import('./types').PcStreamCallbacks,

@@ -4138,6 +4138,8 @@ struct PcRunReq {
     #[serde(default)]
     thinking: Option<bool>,
     #[serde(default)]
+    monitor: Option<usize>,
+    #[serde(default)]
     history: Vec<PcStepHistory>,
 }
 
@@ -4173,6 +4175,19 @@ fn handle_pc_routes(
         }
     }
 
+    if method == "GET" && path == "/api/pc/monitors" {
+        let out = std::process::Command::new("python")
+            .args(["tools/pc_use.py", "monitors"])
+            .output();
+        let body_str = out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| r#"{"monitors":[{"id":0,"label":"Авто (активное окно)","is_primary":false,"w":0,"h":0}]}"#.to_string());
+        return send_json(stream, "200 OK", &body_str);
+    }
+
     if method == "GET" && path == "/api/pc/chrome/status" {
         let out = std::process::Command::new("python")
             .args(["tools/chrome_cdp.py", "status"])
@@ -4187,8 +4202,13 @@ fn handle_pc_routes(
     }
 
     if method == "POST" && path == "/api/pc/chrome/open" {
+        let mon_id = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("monitor").and_then(|m| m.as_u64()))
+            .unwrap_or(0)
+            .to_string();
         let out = std::process::Command::new("python")
-            .args(["tools/chrome_cdp.py", "open"])
+            .args(["tools/chrome_cdp.py", "open", &mon_id])
             .output();
         let body_str = out
             .ok()
@@ -4210,6 +4230,8 @@ fn handle_pc_routes(
             Some(n) => n.max(1),
         };
         let thinking = req.thinking.unwrap_or(false);
+        let monitor_idx = req.monitor.unwrap_or(0);
+        let monitor_arg = monitor_idx.to_string();
         let mut history = req.history;
         let start_step = history.len() + 1;
 
@@ -4220,10 +4242,11 @@ fn handle_pc_routes(
         stream.write_all(hdr.as_bytes())?;
 
         append_pc_log(&format!(
-            "RUN_START task=\"{}\" max_steps={} thinking={} resume_from={}",
+            "RUN_START task=\"{}\" max_steps={} thinking={} monitor={} resume_from={}",
             task.chars().take(120).collect::<String>().replace('\n', " "),
             max_steps,
             thinking,
+            monitor_idx,
             start_step
         ));
 
@@ -4242,7 +4265,7 @@ fn handle_pc_routes(
             let meta_path = pc_dir.join(format!("meta_step_{}.json", step));
             let screen_url = format!("/api/pc/screen/{}?t={}", png_name, now_unix_ms());
 
-            // 1. Capture screen + 0-VRAM Windows 11 WinRT OCR (ru + en-US) + SoM badges
+            // 1. Capture screen + 0-VRAM Chrome CDP / Windows 11 WinRT OCR (ru + en-US) + SoM badges
             let t_cap = Instant::now();
             let cap_out = std::process::Command::new("python")
                 .args([
@@ -4250,6 +4273,7 @@ fn handle_pc_routes(
                     "capture-ocr",
                     &png_path.to_string_lossy(),
                     &meta_path.to_string_lossy(),
+                    &monitor_arg,
                 ])
                 .output();
             let cap_ms = t_cap.elapsed().as_millis() as u64;

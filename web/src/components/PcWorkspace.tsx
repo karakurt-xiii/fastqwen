@@ -53,6 +53,12 @@ const playAttentionChime = (): void => {
 
 type PauseState = { step: number; reason: string; screen_url: string }
 
+type MonitorOption = {
+  id: number
+  label: string
+  is_primary: boolean
+}
+
 const MAX_STEPS_OPTIONS = [10, 15, 25] as const
 
 const cacheBust = (url: string): string =>
@@ -102,6 +108,10 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
   const [windowTitle, setWindowTitle] = useState<string | null>(null)
   const [captureMode, setCaptureMode] = useState<string | null>(null)
   const [cdpOpen, setCdpOpen] = useState(false)
+  const [monitors, setMonitors] = useState<MonitorOption[]>([
+    { id: 0, label: 'Авто (активное окно)', is_primary: false },
+  ])
+  const [selectedMonitor, setSelectedMonitor] = useState<number>(0)
   const [pauseState, setPauseState] = useState<PauseState | null>(null)
 
   const controllerRef = useRef<AbortController | null>(null)
@@ -126,9 +136,20 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
     el.style.height = `${Math.min(el.scrollHeight, 220)}px`
   }, [task])
 
-  /* ---------------- статус Chrome CDP ---------------- */
+  /* ---------------- список мониторов + статус Chrome CDP ---------------- */
   useEffect(() => {
     let alive = true
+    void api.pc
+      .listMonitors()
+      .then((res) => {
+        if (!alive || !Array.isArray(res.monitors) || res.monitors.length === 0) return
+        setMonitors(res.monitors)
+        // Автовыбор второго (не основного) монитора, если подключено 2+ экранов
+        const secondary = res.monitors.find((m) => m.id > 0 && !m.is_primary)
+        if (secondary) setSelectedMonitor(secondary.id)
+      })
+      .catch(() => {})
+
     const poll = async (): Promise<void> => {
       try {
         const res = await api.pc.chromeStatus()
@@ -147,7 +168,7 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
 
   const handleOpenChrome = useCallback(async (): Promise<void> => {
     try {
-      const res = await api.pc.openChromeCdp()
+      const res = await api.pc.openChromeCdp(selectedMonitor)
       setCdpOpen(Boolean(res.ok))
       onToast(
         res.ok
@@ -157,7 +178,7 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
     } catch (e) {
       onToast(`Ошибка Chrome CDP: ${e instanceof Error ? e.message : 'неизвестно'}`)
     }
-  }, [onToast])
+  }, [onToast, selectedMonitor])
 
   /* ---------------- напоминание, пока ждём юзера ---------------- */
   useEffect(() => {
@@ -191,6 +212,7 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
             task,
             max_steps: maxSteps,
             thinking: think,
+            monitor: selectedMonitor,
             history: history.map((h) => ({
               step: h.step,
               active_window: h.active_window,
@@ -235,7 +257,7 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
         setRunning(false)
       }
     },
-    [task, think, maxSteps, onToast],
+    [task, think, maxSteps, selectedMonitor, onToast],
   )
 
   const handleStart = useCallback((): void => {
@@ -324,18 +346,32 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
                 {windowTitle ?? 'окно не определено'}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleOpenChrome()}
-              title="Открыть отдельный профиль Chrome с CDP для агента (логины сохраняются)"
-              className={`shrink-0 rounded-lg border px-2.5 py-1 text-xs transition ${
-                cdpOpen
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                  : 'border-white/[0.08] bg-[#191916] text-[#CFCBC3] hover:border-white/20'
-              }`}
-            >
-              {cdpOpen ? 'Chrome CDP ✓' : 'Открыть Chrome (CDP)'}
-            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              <select
+                value={selectedMonitor}
+                onChange={(e) => setSelectedMonitor(Number(e.target.value))}
+                title="На каком мониторе работает агент"
+                className="rounded-lg border border-white/[0.08] bg-[#191916] px-2 py-1 text-xs text-[#CFCBC3] outline-none focus:border-[#E04F26]/60"
+              >
+                {monitors.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => void handleOpenChrome()}
+                title="Открыть отдельный профиль Chrome с CDP на выбранном мониторе (логины сохраняются)"
+                className={`shrink-0 rounded-lg border px-2.5 py-1 text-xs transition ${
+                  cdpOpen
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-white/[0.08] bg-[#191916] text-[#CFCBC3] hover:border-white/20'
+                }`}
+              >
+                {cdpOpen ? 'Chrome CDP ✓' : 'Открыть Chrome (CDP)'}
+              </button>
+            </div>
           </header>
 
           <div className="relative min-h-[220px] flex-1 bg-[#111110]">

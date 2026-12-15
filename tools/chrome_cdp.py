@@ -148,8 +148,59 @@ def find_chrome_exe() -> Optional[str]:
     return None
 
 
-def launch_chrome_cdp(url: Optional[str] = None, port: int = CDP_PORT) -> bool:
+def get_monitor_bounds(monitor_idx: int) -> Optional[Tuple[int, int, int, int]]:
+    if not monitor_idx or monitor_idx <= 0:
+        return None
+    try:
+        import mss
+        with mss.mss() as sct:
+            if 1 <= monitor_idx < len(sct.monitors):
+                m = sct.monitors[monitor_idx]
+                return (int(m["left"]), int(m["top"]), int(m["width"]), int(m["height"]))
+    except Exception:
+        pass
+    return None
+
+
+def _move_page_to_bounds(page: Any, bounds: Optional[Tuple[int, int, int, int]]) -> None:
+    if not bounds or page is None:
+        return
+    l, t, w, h = bounds
+    try:
+        cdp = page.context.new_cdp_session(page)
+        win = cdp.send("Browser.getWindowForTarget")
+        wid = win.get("windowId")
+        if wid is not None:
+            cdp.send("Browser.setWindowBounds", {
+                "windowId": wid,
+                "bounds": {"windowState": "normal"},
+            })
+            cdp.send("Browser.setWindowBounds", {
+                "windowId": wid,
+                "bounds": {"left": l, "top": t, "width": w, "height": h, "windowState": "normal"},
+            })
+            cdp.send("Browser.setWindowBounds", {
+                "windowId": wid,
+                "bounds": {"windowState": "maximized"},
+            })
+        cdp.detach()
+    except Exception:
+        pass
+
+
+def launch_chrome_cdp(url: Optional[str] = None, port: int = CDP_PORT, bounds: Optional[Tuple[int, int, int, int]] = None) -> bool:
     if is_cdp_open(port):
+        if bounds:
+            try:
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as pw:
+                    browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=2000)
+                    page = _pick_active_page(browser)
+                    if page is not None:
+                        _move_page_to_bounds(page, bounds)
+                        page.bring_to_front()
+            except Exception:
+                pass
         return True
     exe = find_chrome_exe()
     if not exe:
@@ -162,6 +213,9 @@ def launch_chrome_cdp(url: Optional[str] = None, port: int = CDP_PORT) -> bool:
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    if bounds:
+        cmd.append(f"--window-position={bounds[0]},{bounds[1]}")
+        cmd.append(f"--window-size={bounds[2]},{bounds[3]}")
     if url:
         cmd.append(url)
     else:
@@ -176,6 +230,16 @@ def launch_chrome_cdp(url: Optional[str] = None, port: int = CDP_PORT) -> bool:
     while time.perf_counter() < deadline:
         if is_cdp_open(port, timeout=0.12):
             time.sleep(0.25)
+            if bounds:
+                try:
+                    from playwright.sync_api import sync_playwright
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=2000)
+                        page = _pick_active_page(browser)
+                        if page is not None:
+                            _move_page_to_bounds(page, bounds)
+                except Exception:
+                    pass
             return True
         time.sleep(0.15)
     return False
@@ -240,10 +304,10 @@ def snapshot_active_tab(fg_title: str = "", max_refs: int = 85) -> Optional[Dict
         return None
 
 
-def cdp_open_url(url: str) -> Tuple[bool, str]:
+def cdp_open_url(url: str, bounds: Optional[Tuple[int, int, int, int]] = None) -> Tuple[bool, str]:
     already = is_cdp_open()
     if not already:
-        if not launch_chrome_cdp(url):
+        if not launch_chrome_cdp(url, bounds=bounds):
             return False, "chrome_cdp launch failed"
         # Wait briefly for initial navigation to settle
         try:
@@ -256,6 +320,7 @@ def cdp_open_url(url: str) -> Tuple[bool, str]:
                         page.wait_for_load_state("domcontentloaded", timeout=7000)
                     except Exception:
                         pass
+                    _move_page_to_bounds(page, bounds)
                     try:
                         page.bring_to_front()
                     except Exception:
@@ -271,13 +336,14 @@ def cdp_open_url(url: str) -> Tuple[bool, str]:
             browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=2000)
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
             target_page = None
-            # Reuse blank tab or current non-FQ-Chat tab? Opening in active non-FQ tab keeps tab bar clean!
+            # Reuse blank tab or current non-FQ-Chat tab on same domain
             for p in reversed(ctx.pages):
                 if p.url == "about:blank" or (not _is_ignored_url(p.url) and url.split("/")[2:3] == p.url.split("/")[2:3]):
                     target_page = p
                     break
             if target_page is None:
                 target_page = ctx.new_page()
+            _move_page_to_bounds(target_page, bounds)
             try:
                 target_page.bring_to_front()
             except Exception:
@@ -366,9 +432,11 @@ def cdp_execute_action(action: Dict[str, Any], t: str, ref: Optional[str], fg_ti
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "open":
-        url = sys.argv[2] if len(sys.argv) > 2 else None
-        ok = launch_chrome_cdp(url)
-        print(json.dumps({"ok": ok, "port": CDP_PORT, "profile": str(PROFILE_DIR)}))
+        mon_idx = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
+        url = sys.argv[3] if len(sys.argv) > 3 else None
+        bounds = get_monitor_bounds(mon_idx)
+        ok = launch_chrome_cdp(url, bounds=bounds)
+        print(json.dumps({"ok": ok, "port": CDP_PORT, "monitor": mon_idx, "profile": str(PROFILE_DIR)}))
     elif cmd == "snapshot":
         snap = snapshot_active_tab()
         print(json.dumps({"ok": snap is not None, "url": snap.get("url") if snap else "", "refs": len(snap.get("refs", [])) if snap else 0}, ensure_ascii=False))
