@@ -4098,7 +4098,10 @@ fn handle_pc_routes(
         if task.is_empty() {
             return send_json(stream, "400 Bad Request", r#"{"error":"task is empty"}"#);
         }
-        let max_steps = req.max_steps.unwrap_or(20).clamp(1, 40);
+        let max_steps = match req.max_steps {
+            Some(0) | None => 250,
+            Some(n) => n.clamp(1, 250),
+        };
         let thinking = req.thinking.unwrap_or(false);
         let mut history = req.history;
         let start_step = history.len() + 1;

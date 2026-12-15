@@ -93,7 +93,7 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
     'Открой Chrome, зайди на 2gis.ru, найди кофейню и запиши адрес в notes.md на рабочем столе…',
   )
   const [think, setThink] = useState(false)
-  const [maxSteps, setMaxSteps] = useState<number>(20)
+  const [maxSteps, setMaxSteps] = useState<number>(0)
 
   const [running, setRunning] = useState(false)
   const [steps, setSteps] = useState<PcStepItem[]>([])
@@ -440,12 +440,13 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
                 onChange={(event) => setMaxSteps(Number(event.target.value))}
                 className="rounded-lg border border-white/[0.08] bg-[#191916] px-3 py-2 text-sm text-[#EAE7E1] outline-none focus:border-[#E04F26]/60"
               >
+                <option value={0}>∞ (авто)</option>
                 {MAX_STEPS_OPTIONS.map((option) => (
                   <option key={option} value={option}>
                     {option}
                   </option>
                 ))}
-                <option value={20}>20</option>
+                <option value={100}>100</option>
               </select>
             </div>
 
