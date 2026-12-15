@@ -4177,6 +4177,7 @@ fn handle_pc_routes(
 
     if method == "GET" && path == "/api/pc/monitors" {
         let out = std::process::Command::new("python")
+            .env("PYTHONIOENCODING", "utf-8")
             .args(["tools/pc_use.py", "monitors"])
             .output();
         let body_str = out
@@ -4190,6 +4191,7 @@ fn handle_pc_routes(
 
     if method == "GET" && path == "/api/pc/chrome/status" {
         let out = std::process::Command::new("python")
+            .env("PYTHONIOENCODING", "utf-8")
             .args(["tools/chrome_cdp.py", "status"])
             .output();
         let body_str = out
@@ -4208,6 +4210,7 @@ fn handle_pc_routes(
             .unwrap_or(0)
             .to_string();
         let out = std::process::Command::new("python")
+            .env("PYTHONIOENCODING", "utf-8")
             .args(["tools/chrome_cdp.py", "open", &mon_id])
             .output();
         let body_str = out
@@ -4257,6 +4260,13 @@ fn handle_pc_routes(
 
         append_pc_log("PC_MODE winrt_ocr=true vram_cache=full");
 
+        if monitor_idx > 0 {
+            let _ = std::process::Command::new("python")
+                .env("PYTHONIOENCODING", "utf-8")
+                .args(["tools/chrome_cdp.py", "snap", &monitor_arg])
+                .output();
+        }
+
         for idx in 0..max_steps {
             let step = start_step + idx;
             let t_step = Instant::now();
@@ -4268,6 +4278,7 @@ fn handle_pc_routes(
             // 1. Capture screen + 0-VRAM Chrome CDP / Windows 11 WinRT OCR (ru + en-US) + SoM badges
             let t_cap = Instant::now();
             let cap_out = std::process::Command::new("python")
+                .env("PYTHONIOENCODING", "utf-8")
                 .args([
                     "tools/pc_use.py",
                     "capture-ocr",
@@ -4447,6 +4458,7 @@ fn handle_pc_routes(
                 let act_json_path = pc_dir.join(format!("act_step_{}.json", step));
                 let _ = fs::write(&act_json_path, serde_json::to_string(&decision.actions)?);
                 let act_out = std::process::Command::new("python")
+                    .env("PYTHONIOENCODING", "utf-8")
                     .args([
                         "tools/pc_use.py",
                         "act",

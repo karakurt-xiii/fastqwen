@@ -9,6 +9,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 CDP_PORT = 9222
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -162,10 +167,75 @@ def get_monitor_bounds(monitor_idx: int) -> Optional[Tuple[int, int, int, int]]:
     return None
 
 
+def _find_chrome_hwnd_by_title(title: str) -> int:
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        target = (title or "").strip().lower()
+        found = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value != "Chrome_WidgetWin_1":
+                return True
+            t_len = user32.GetWindowTextLengthW(hwnd)
+            if t_len <= 0:
+                return True
+            t_buf = ctypes.create_unicode_buffer(t_len + 1)
+            user32.GetWindowTextW(hwnd, t_buf, t_len + 1)
+            txt = t_buf.value.lower()
+            if "fq-chat" in txt:
+                return True
+            if target and target in txt:
+                found.insert(0, hwnd)
+            else:
+                found.append(hwnd)
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        return int(found[0]) if found else 0
+    except Exception:
+        return 0
+
+
 def _move_page_to_bounds(page: Any, bounds: Optional[Tuple[int, int, int, int]]) -> None:
     if not bounds or page is None:
         return
     l, t, w, h = bounds
+    moved_win32 = False
+    try:
+        title = ""
+        try:
+            title = page.title() or ""
+        except Exception:
+            pass
+        hwnd = _find_chrome_hwnd_by_title(title)
+        if hwnd:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            try:
+                user32.SetProcessDpiAwarenessContext(-4)  # PER_MONITOR_AWARE_V2
+            except Exception:
+                pass
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                cx = (rect.left + rect.right) // 2
+                cy = (rect.top + rect.bottom) // 2
+                if l <= cx < l + w and t <= cy < t + h:
+                    return
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetWindowPos(hwnd, 0, l + 16, t + 16, max(640, w - 32), max(480, h - 32), 0x0044)
+            user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            moved_win32 = True
+    except Exception:
+        pass
+    if moved_win32:
+        return
     try:
         cdp = page.context.new_cdp_session(page)
         win = cdp.send("Browser.getWindowForTarget")
@@ -338,7 +408,11 @@ def cdp_open_url(url: str, bounds: Optional[Tuple[int, int, int, int]] = None) -
             target_page = None
             # Reuse blank tab or current non-FQ-Chat tab on same domain
             for p in reversed(ctx.pages):
-                if p.url == "about:blank" or (not _is_ignored_url(p.url) and url.split("/")[2:3] == p.url.split("/")[2:3]):
+                if (
+                    p.url == "about:blank"
+                    or p.url.startswith("chrome://new-tab")
+                    or (not _is_ignored_url(p.url) and url.split("/")[2:3] == p.url.split("/")[2:3])
+                ):
                     target_page = p
                     break
             if target_page is None:
@@ -437,6 +511,12 @@ if __name__ == "__main__":
         bounds = get_monitor_bounds(mon_idx)
         ok = launch_chrome_cdp(url, bounds=bounds)
         print(json.dumps({"ok": ok, "port": CDP_PORT, "monitor": mon_idx, "profile": str(PROFILE_DIR)}))
+    elif cmd == "snap":
+        mon_idx = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
+        bounds = get_monitor_bounds(mon_idx)
+        if bounds and is_cdp_open():
+            launch_chrome_cdp(None, bounds=bounds)
+        print(json.dumps({"ok": True, "monitor": mon_idx, "open": is_cdp_open()}))
     elif cmd == "snapshot":
         snap = snapshot_active_tab()
         print(json.dumps({"ok": snap is not None, "url": snap.get("url") if snap else "", "refs": len(snap.get("refs", [])) if snap else 0}, ensure_ascii=False))

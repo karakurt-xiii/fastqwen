@@ -11,6 +11,11 @@ import mss
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.08
 
@@ -143,7 +148,7 @@ def cmd_monitors():
             tag = "Основной" if prim else "Доп. экран"
             out.append({
                 "id": idx,
-                "label": f"{tag} ({m['width']}×{m['height']})",
+                "label": f"{tag} ({m['width']}x{m['height']})",
                 "is_primary": prim,
                 "left": int(m["left"]),
                 "top": int(m["top"]),
@@ -325,6 +330,7 @@ def cmd_capture_ocr(out_jpg, out_json, monitor_idx=0):
 
     win_ctrl = _top_window_on_monitor(monitor, fg, monitor_idx)
     fg_name = win_ctrl.Name if win_ctrl else "Рабочий стол"
+    win_cls = (win_ctrl.ClassName or "") if win_ctrl else ""
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import chrome_cdp
@@ -334,7 +340,7 @@ def cmd_capture_ocr(out_jpg, out_json, monitor_idx=0):
     body_preview = ""
     elements = []
 
-    is_target_chrome = ("chrome" in fg_name.lower()) and ("fq-chat" not in fg_name.lower())
+    is_target_chrome = ("chrome" in fg_name.lower() or "chrome_widgetwin" in win_cls.lower()) and ("fq-chat" not in fg_name.lower())
     snap = chrome_cdp.snapshot_active_tab(fg_name, max_refs=85) if (is_target_chrome and chrome_cdp.is_cdp_open()) else None
 
     if snap and (len(snap.get("refs") or []) > 0 or len(snap.get("body_preview") or "") > 40):
