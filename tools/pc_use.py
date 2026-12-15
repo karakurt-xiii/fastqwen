@@ -272,7 +272,30 @@ def cmd_capture_ocr(out_jpg, out_json):
             "rect": (rl, rt, rr, rb),
         })
 
-    # Render live preview 960x540 with Set-of-Mark OCR badges for UI
+    # Merge fast UIA interactive controls (icons without text: Close X, Back, Refresh, New Tab, Edit boxes)
+    try:
+        uia_els = collect_elements(fg, mon_left, mon_top, screen_w, screen_h, max_items=35)
+        next_id = len(elements) + 1
+        for u in uia_els:
+            if len(elements) >= 120:
+                break
+            ux, uy = u["cx"], u["cy"]
+            # Skip if an OCR element already covers this spot
+            if any(abs(e["cx"] - ux) < 28 and abs(e["cy"] - uy) < 20 for e in elements):
+                continue
+            elements.append({
+                "id": next_id,
+                "name": u["name"],
+                "role": u["role"],
+                "cx": ux,
+                "cy": uy,
+                "rect": u["rect"],
+            })
+            next_id += 1
+    except Exception:
+        pass
+
+    # Render live preview 960x540 with Set-of-Mark badges (orange = OCR text, blue = UIA icons/buttons)
     prev_scale = min(960 / screen_w, 540 / screen_h, 1.0)
     prev_w, prev_h = int(screen_w * prev_scale), int(screen_h * prev_scale)
     img_prev = img.resize((prev_w, prev_h), Image.Resampling.BILINEAR)
@@ -281,17 +304,18 @@ def cmd_capture_ocr(out_jpg, out_json):
         font = ImageFont.truetype("arial.ttf", 11)
     except Exception:
         font = ImageFont.load_default()
-    for el in elements[:60]:
+    for el in elements[:85]:
         l, t, r, b = el["rect"]
         dl = int((l - mon_left) * prev_scale)
         dt = int((t - mon_top) * prev_scale)
         dr = int((r - mon_left) * prev_scale)
         db = int((b - mon_top) * prev_scale)
-        draw.rectangle([dl, dt, dr, db], outline="#E04F26", width=1)
+        col = "#E04F26" if el["role"] == "OCR" else "#2563EB"
+        draw.rectangle([dl, dt, dr, db], outline=col, width=1)
         lbl = str(el["id"])
         pw = draw.textlength(lbl, font=font) + 6
         px, py = max(0, dl), max(0, dt - 13)
-        draw.rectangle([px, py, px + pw, py + 13], fill="#E04F26")
+        draw.rectangle([px, py, px + pw, py + 13], fill=col)
         draw.text((px + 3, py), lbl, fill="white", font=font)
 
     img_prev.save(out_jpg, format="JPEG", quality=75)
@@ -428,10 +452,22 @@ def cmd_act(elements_json, actions_json):
                     pyautogui.hotkey(*keys)
                     log.append(f"hotkey {keys}")
             elif t == "scroll":
-                amt = int(action.get("amount", 500))
-                d = str(action.get("dir", "down"))
-                pyautogui.scroll(-amt if d == "down" else amt)
-                log.append(f"scrolled {d}")
+                eid = action.get("id")
+                if eid in el_map:
+                    pyautogui.moveTo(*el_map[eid])
+                elif "x" in action and "y" in action:
+                    sx = mon_left + int(action["x"] * screen_w / 1000)
+                    sy = mon_top + int(action["y"] * screen_h / 1000)
+                    pyautogui.moveTo(sx, sy)
+                if "dy" in action:
+                    dy = int(action["dy"])
+                    pyautogui.scroll(dy * 120)
+                    log.append(f"scrolled dy={dy}")
+                else:
+                    amt = int(action.get("amount", 500))
+                    d = str(action.get("dir", "down"))
+                    pyautogui.scroll(-amt if d == "down" else amt)
+                    log.append(f"scrolled {d} {amt}")
             elif t == "open_url":
                 u = str(action.get("url", ""))
                 if u:
