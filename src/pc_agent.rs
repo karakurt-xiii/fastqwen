@@ -29,6 +29,8 @@ pub struct PcCaptureMeta {
     #[serde(default)]
     pub active_window: String,
     #[serde(default)]
+    pub screen_b64: String,
+    #[serde(default)]
     pub elements: Vec<PcElement>,
 }
 
@@ -133,7 +135,7 @@ pub fn build_pc_step_prompt(
     p.push('\n');
     p.push_str(&"<|vision_start|>".repeat(1));
     for _ in 0..n_vis_tokens {
-        p.push_str("<|image|>");
+        p.push_str("<|image_pad|>");
     }
     p.push_str("<|vision_end|>");
     p.push('\n');
@@ -289,6 +291,7 @@ mod tests {
             screen_w: 1920,
             screen_h: 1080,
             active_window: "Блокнот".into(),
+            screen_b64: String::new(),
             elements: vec![PcElement {
                 id: 1,
                 name: "Кнопка".into(),
@@ -301,7 +304,7 @@ mod tests {
         let prompt = build_pc_step_prompt("открой файл", &[], &meta, n, true);
 
         // Count exact number of <|image|> tokens
-        let count = prompt.matches("<|image|>").count();
+        let count = prompt.matches("<|image_pad|>").count();
         assert_eq!(count, n, "expected {} image tokens, got {}", n, count);
 
         // Verify vision block structure
@@ -315,6 +318,7 @@ mod tests {
             screen_w: 1920,
             screen_h: 1080,
             active_window: "Проводник".into(),
+            screen_b64: String::new(),
             elements: vec![],
         };
         let history = vec![
@@ -342,7 +346,7 @@ mod tests {
         assert!(prompt.contains(THINK_CLOSE));
 
         // Only current step has vision tokens
-        let count = prompt.matches("<|image|>").count();
+        let count = prompt.matches("<|image_pad|>").count();
         assert_eq!(count, 3);
     }
 
@@ -352,6 +356,7 @@ mod tests {
             screen_w: 800,
             screen_h: 600,
             active_window: "".into(),
+            screen_b64: String::new(),
             elements: vec![],
         };
         let prompt_think = build_pc_step_prompt("тест", &[], &meta, 2, true);

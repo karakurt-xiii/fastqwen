@@ -77,13 +77,13 @@ def cmd_capture(out_png, out_json):
 
     elements = get_elements()
     
-    # Downscale logic
-    target_w, target_h = 1024, 576
+    # Downscale to 768x432 (~288 vision tokens -> 2x faster Vision & Prefill!)
+    target_w, target_h = 768, 432
     scale_x = target_w / screen_w
     scale_y = target_h / screen_h
     scale = min(scale_x, scale_y)
     new_w, new_h = int(screen_w * scale), int(screen_h * scale)
-    img_resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    img_resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
     
     draw = ImageDraw.Draw(img_resized)
     try:
@@ -109,11 +109,17 @@ def cmd_capture(out_png, out_json):
         draw.text((px + 4, py + 1), label, fill="white", font=font)
 
     img_resized.save(out_png)
-    
+    import base64, io
+    buf = io.BytesIO()
+    img_resized.save(buf, format="JPEG", quality=72)
+    screen_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    fg = auto.GetForegroundControl()
     result = {
         "screen_w": screen_w,
         "screen_h": screen_h,
-        "active_window": auto.GetForegroundControl().Name if auto.GetForegroundControl() else "",
+        "active_window": fg.Name if fg else "",
+        "screen_b64": screen_b64,
         "elements": [{k: v for k, v in el.items() if k != "rect"} for el in elements]
     }
     
@@ -137,59 +143,112 @@ def cmd_act(elements_json, actions_json):
         
     log = []
     try:
-        for action in actions:
-            t = action.get("type")
+        for raw_act in actions:
+            if not isinstance(raw_act, dict):
+                continue
+            action = dict(raw_act)
+            t = action.get("type") or action.get("action")
+            # Support shorthand forms like {"open_url": "https://..."}, {"click": 2}, {"wait": 2000}
+            if not t:
+                for k in ("click", "double_click", "right_click", "click_xy", "type", "key", "hotkey", "scroll", "open_url", "open_app", "wait", "write_note"):
+                    if k in action:
+                        t = k
+                        val = action[k]
+                        if k in ("click", "double_click", "right_click") and isinstance(val, int):
+                            action["id"] = val
+                        elif k == "click_xy" and isinstance(val, (list, tuple)) and len(val) >= 2:
+                            action["x"], action["y"] = val[0], val[1]
+                        elif k == "type" and isinstance(val, str):
+                            action["text"] = val
+                        elif k == "key" and isinstance(val, str):
+                            action["key"] = val
+                        elif k == "hotkey" and isinstance(val, list):
+                            action["keys"] = val
+                        elif k == "scroll" and isinstance(val, str):
+                            action["dir"] = val
+                        elif k == "open_url" and isinstance(val, str):
+                            action["url"] = val
+                        elif k == "open_app" and isinstance(val, str):
+                            action["app"] = val
+                        elif k == "wait" and isinstance(val, (int, float)):
+                            action["sec"] = val / 1000.0 if val > 30 else float(val)
+                        break
             if t == "click":
-                cx, cy = el_map[action["id"]]
-                pyautogui.click(cx, cy)
-                log.append(f"clicked [{action['id']}]")
+                eid = action.get("id")
+                if eid in el_map:
+                    cx, cy = el_map[eid]
+                    pyautogui.click(cx, cy)
+                    log.append(f"clicked [{eid}]")
+                else:
+                    log.append(f"skip click: unknown id {eid}")
             elif t == "double_click":
-                cx, cy = el_map[action["id"]]
-                pyautogui.doubleClick(cx, cy)
-                log.append(f"double_clicked [{action['id']}]")
+                eid = action.get("id")
+                if eid in el_map:
+                    cx, cy = el_map[eid]
+                    pyautogui.doubleClick(cx, cy)
+                    log.append(f"double_clicked [{eid}]")
             elif t == "right_click":
-                cx, cy = el_map[action["id"]]
-                pyautogui.rightClick(cx, cy)
-                log.append(f"right_clicked [{action['id']}]")
+                eid = action.get("id")
+                if eid in el_map:
+                    cx, cy = el_map[eid]
+                    pyautogui.rightClick(cx, cy)
+                    log.append(f"right_clicked [{eid}]")
             elif t == "click_xy":
                 x = int(action["x"] * screen_w / 1000)
                 y = int(action["y"] * screen_h / 1000)
                 pyautogui.click(x, y)
                 log.append(f"clicked_xy ({x},{y})")
             elif t == "type":
-                pyperclip.copy(action["text"])
+                txt = str(action.get("text", ""))
+                pyperclip.copy(txt)
                 pyautogui.hotkey('ctrl', 'v')
                 if action.get("enter"):
                     pyautogui.press('enter')
-                log.append(f"typed '{action['text'][:20]}...'")
+                log.append(f"typed '{txt[:24]}'")
             elif t == "key":
-                pyautogui.press(action["key"])
-                log.append(f"pressed {action['key']}")
+                kname = str(action.get("key", "enter"))
+                pyautogui.press(kname)
+                log.append(f"pressed {kname}")
             elif t == "hotkey":
-                pyautogui.hotkey(*action["keys"])
-                log.append(f"hotkey {action['keys']}")
+                keys = action.get("keys") or []
+                if keys:
+                    pyautogui.hotkey(*keys)
+                    log.append(f"hotkey {keys}")
             elif t == "scroll":
-                amt = action.get("amount", 500)
-                pyautogui.scroll(-amt if action["dir"] == "down" else amt)
-                log.append(f"scrolled {action['dir']}")
+                amt = int(action.get("amount", 500))
+                d = str(action.get("dir", "down"))
+                pyautogui.scroll(-amt if d == "down" else amt)
+                log.append(f"scrolled {d}")
             elif t == "open_url":
-                webbrowser.open(action["url"])
-                time.sleep(1.5)
-                log.append(f"opened {action['url']}")
+                u = str(action.get("url", ""))
+                if u:
+                    webbrowser.open(u)
+                    time.sleep(1.5)
+                    log.append(f"opened {u}")
             elif t == "open_app":
-                subprocess.Popen(action["app"], shell=True)
-                time.sleep(1.2)
-                log.append(f"opened app {action['app']}")
+                app = str(action.get("app", ""))
+                if app:
+                    subprocess.Popen(app, shell=True)
+                    time.sleep(1.2)
+                    log.append(f"opened app {app}")
             elif t == "wait":
-                time.sleep(min(max(action["sec"], 0.1), 10.0))
-                log.append(f"waited {action['sec']}s")
+                sec = float(action.get("sec", 1.0))
+                if sec > 30:
+                    sec = sec / 1000.0
+                time.sleep(min(max(sec, 0.1), 8.0))
+                log.append(f"waited {sec:.1f}s")
             elif t == "write_note":
-                p = Path(action["path"]).expanduser()
-                if p.name.lower() == "desktop":
-                    p = Path.home() / "Desktop"
+                raw_p = str(action.get("path", "Desktop/notes.md"))
+                if "fq_chats" in raw_p.lower():
+                    log.append("blocked fq_chats path")
+                    continue
+                p = Path(raw_p).expanduser()
+                if not p.is_absolute():
+                    p = Path.home() / p
+                p.parent.mkdir(parents=True, exist_ok=True)
                 mode = "a" if action.get("append") else "w"
                 with open(p, mode, encoding="utf-8") as f:
-                    f.write(action["content"])
+                    f.write(str(action.get("content", "")))
                 log.append(f"wrote note to {p}")
     except pyautogui.FailSafeException:
         print(json.dumps({"ok": False, "failsafe": True, "log": log}))

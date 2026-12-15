@@ -221,14 +221,20 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
 
   /* ---------------- рендер ---------------- */
 
-  const screenSrc = currentScreenUrl ? cacheBust(currentScreenUrl) : null
+  const screenSrc = currentScreenUrl
+    ? currentScreenUrl.startsWith('data:')
+      ? currentScreenUrl
+      : cacheBust(currentScreenUrl)
+    : null
   const pauseScreenSrc =
     pauseState && pauseState.screen_url
-      ? cacheBust(pauseState.screen_url)
+      ? pauseState.screen_url.startsWith('data:')
+        ? pauseState.screen_url
+        : cacheBust(pauseState.screen_url)
       : null
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-4 bg-[#111110] p-4 text-[#EAE7E1] lg:p-6">
+    <div className="flex h-full w-full flex-1 min-h-0 flex-col gap-4 bg-[#111110] p-4 text-[#EAE7E1] lg:p-6">
       {/* ---------- баннер паузы ---------- */}
       {pauseState && (
         <div className="flex flex-col gap-3 rounded-xl border border-[#E04F26]/50 bg-[#E04F26]/10 p-4 sm:flex-row sm:items-center sm:justify-between">

@@ -4149,6 +4149,7 @@ fn handle_pc_routes(
                         screen_w: 1920,
                         screen_h: 1080,
                         active_window: String::new(),
+                        screen_b64: String::new(),
                         elements: Vec::new(),
                     }),
                 Ok(o) => {
@@ -4165,12 +4166,18 @@ fn handle_pc_routes(
                 }
             };
 
+            let live_screen_src = if !meta.screen_b64.is_empty() {
+                meta.screen_b64.clone()
+            } else {
+                screen_url.clone()
+            };
+
             if !send_sse_event(
                 stream,
                 "step_screen",
                 &serde_json::json!({
                     "step": step,
-                    "screen_url": screen_url,
+                    "screen_url": live_screen_src,
                     "active_window": meta.active_window,
                     "elem_count": meta.elements.len(),
                 })
@@ -4204,19 +4211,24 @@ fn handle_pc_routes(
             };
 
             eng.vis_overrides.clear();
+            let mut first_vis_pos: Option<usize> = None;
             if let Some(&pad_id) = tok.token_to_id.get("<|image_pad|>") {
                 let mut vi = 0usize;
                 for (pos_idx, &tid) in prompt_slice.iter().enumerate() {
                     if tid == pad_id && vi < vis_vecs.len() {
+                        if first_vis_pos.is_none() {
+                            first_vis_pos = Some(pos_idx);
+                        }
                         eng.vis_overrides.insert(pos_idx, vis_vecs[vi].clone());
                         vi += 1;
                     }
                 }
-                eng.invalidate_prefix_cache();
             }
 
+            // Cache static system prompt prefix (before <|image_pad|>) so every step reuses it!
+            let save_sys_at = first_vis_pos.and_then(|p| align_prefix_tokens_4(p.saturating_sub(4)));
             let t_pf = Instant::now();
-            let (next_tok, _) = eng.prefill_cached_with_prefix_save(prompt_slice, mtp_head.as_deref_mut(), None)?;
+            let (next_tok, _) = eng.prefill_cached_with_prefix_save(prompt_slice, mtp_head.as_deref_mut(), save_sys_at)?;
             eng.vis_overrides.clear();
             let pf_ms = t_pf.elapsed().as_millis() as u64;
 
