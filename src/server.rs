@@ -4173,6 +4173,32 @@ fn handle_pc_routes(
         }
     }
 
+    if method == "GET" && path == "/api/pc/chrome/status" {
+        let out = std::process::Command::new("python")
+            .args(["tools/chrome_cdp.py", "status"])
+            .output();
+        let body_str = out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| r#"{"open":false}"#.to_string());
+        return send_json(stream, "200 OK", &body_str);
+    }
+
+    if method == "POST" && path == "/api/pc/chrome/open" {
+        let out = std::process::Command::new("python")
+            .args(["tools/chrome_cdp.py", "open"])
+            .output();
+        let body_str = out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| r#"{"ok":false}"#.to_string());
+        return send_json(stream, "200 OK", &body_str);
+    }
+
     if method == "POST" && path == "/api/pc/run" {
         let req: PcRunReq = serde_json::from_slice(body)?;
         let task = req.task.trim().to_string();
@@ -4234,9 +4260,7 @@ fn handle_pc_routes(
                     .unwrap_or(PcCaptureMeta {
                         screen_w: 1920,
                         screen_h: 1080,
-                        active_window: String::new(),
-                        screen_b64: String::new(),
-                        elements: Vec::new(),
+                        ..Default::default()
                     }),
                 Ok(o) => {
                     let msg = format!("capture-ocr failed: {}", String::from_utf8_lossy(&o.stderr));
@@ -4265,6 +4289,8 @@ fn handle_pc_routes(
                     "step": step,
                     "screen_url": live_screen_src,
                     "active_window": meta.active_window,
+                    "mode": meta.mode,
+                    "page_url": meta.page_url,
                     "elem_count": meta.elements.len(),
                 })
                 .to_string(),
@@ -4273,10 +4299,13 @@ fn handle_pc_routes(
                 return Ok(());
             }
 
-            // 2. Delta check on OCR text + build pure-text OCR prompt (0 visual tokens, full 8GB VRAM for Qwen 4!)
+            // 2. Delta check on CDP DOM/OCR text + build pure-text prompt (0 visual tokens, full 8GB VRAM for Qwen 4!)
+            let body_head: String = meta.body_preview.chars().take(800).collect();
             let ocr_sig = format!(
-                "{}|{}",
-                meta.active_window,
+                "{}|{}|{}|{}",
+                meta.mode,
+                meta.page_url,
+                body_head,
                 meta.elements
                     .iter()
                     .map(|e| e.name.as_str())
@@ -4447,6 +4476,8 @@ fn handle_pc_routes(
                         "step": step,
                         "screen_url": live_screen_src,
                         "active_window": meta.active_window,
+                        "mode": meta.mode,
+                        "intent": decision.intent,
                         "thought": decision.thought,
                         "actions": act_log,
                         "elapsed_ms": t_step.elapsed().as_millis() as u64,
@@ -4458,8 +4489,8 @@ fn handle_pc_routes(
             }
 
             append_pc_log(&format!(
-                "STEP {} cap={}ms vis={}ms pf={}ms dec={}ms({}) act={}ms ok={} failsafe={} actions={:?}",
-                step, cap_ms, vis_ms, pf_ms, dec_ms, gen_toks, act_ms, act_ok, failsafe_triggered, act_log
+                "STEP {} mode={} cap={}ms vis={}ms pf={}ms dec={}ms({}) act={}ms ok={} failsafe={} actions={:?}",
+                step, meta.mode, cap_ms, vis_ms, pf_ms, dec_ms, gen_toks, act_ms, act_ok, failsafe_triggered, act_log
             ));
 
             history.push(PcStepHistory {
@@ -4476,6 +4507,8 @@ fn handle_pc_routes(
                     "step": step,
                     "screen_url": live_screen_src,
                     "active_window": meta.active_window,
+                    "mode": meta.mode,
+                    "intent": decision.intent,
                     "thought": decision.thought,
                     "actions": act_log,
                     "elapsed_ms": t_step.elapsed().as_millis() as u64,

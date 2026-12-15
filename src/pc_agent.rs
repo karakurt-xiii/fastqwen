@@ -13,21 +13,31 @@ const THINK_CLOSE: &str = concat!("</", "think>");
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PcElement {
     pub id: usize,
+    #[serde(default, rename = "ref")]
+    pub dom_ref: Option<String>,
     pub name: String,
     pub role: String,
+    #[serde(default)]
+    pub href: Option<String>,
     pub cx: i32,
     pub cy: i32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PcCaptureMeta {
     pub screen_w: i32,
     pub screen_h: i32,
     #[serde(default)]
     pub active_window: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub page_url: String,
+    #[serde(default)]
+    pub body_preview: String,
     #[serde(default)]
     pub screen_b64: String,
     #[serde(default)]
@@ -38,6 +48,8 @@ pub struct PcCaptureMeta {
 pub struct PcDecision {
     #[serde(default)]
     pub thought: String,
+    #[serde(default)]
+    pub intent: String,
     #[serde(default)]
     pub actions: Vec<Value>,
     #[serde(default)]
@@ -94,25 +106,28 @@ pub fn pc_system_prompt() -> &'static str {
 // ── Prompt builder ───────────────────────────────────────────────────────────
 
 pub fn pc_ocr_system_prompt() -> &'static str {
-    "You are FastQwen PC — a fast, accurate Windows automation agent powered by Qwen 4 35B + Windows 11 native OCR.\n\
-On every step you receive the active window title and a numbered list of ALL visible text elements on screen with their exact IDs `[1]..[N]`.\n\
+    "You are FastQwen PC — a fast hybrid Windows + Browser automation agent powered by Qwen 4 35B.\n\
+On every step you receive EITHER:\n\
+- Chrome DOM mode (`chrome_cdp`): exact page URL, full `bodyPreview` text (including scrolled content!), and interactive DOM `refs` (`e1..eN` with links `-> href`).\n\
+- Desktop OCR+UIA mode (`ocr_uia`): all visible text lines and clickable icon controls `[1]..[N]`.\n\
 Respond with ONLY a single valid JSON object (no markdown, no prose):\n\
-{\"thought\": \"краткая мысль по-русски\", \"actions\": [...], \"done\": false, \"summary\": \"\", \"pause_for_user\": null}\n\
-Available actions (batch 1-4 actions per step for speed!):\n\
-- {\"type\": \"click\", \"id\": 5}  (clicks the exact center of OCR element [5]!)\n\
-- {\"type\": \"double_click\", \"id\": 5}\n\
-- {\"type\": \"type\", \"text\": \"кофейня Косшы\", \"enter\": true}\n\
-- {\"type\": \"key\", \"key\": \"enter\"}\n\
-- {\"type\": \"hotkey\", \"keys\": [\"ctrl\", \"a\"]}\n\
-- {\"type\": \"scroll\", \"dir\": \"down\", \"amount\": 600}\n\
-- {\"type\": \"open_url\", \"url\": \"https://2gis.kz\"}\n\
-- {\"type\": \"open_app\", \"app\": \"notepad\"}\n\
-- {\"type\": \"wait\", \"sec\": 1.5}\n\
+{\"thought\": \"краткая мысль по-русски\", \"intent\": \"короткое действие для HUD\", \"actions\": [...], \"done\": false, \"summary\": \"\", \"pause_for_user\": null}\n\
+Available actions (batch 1-5 actions per step for speed!):\n\
+- {\"type\": \"click\", \"ref\": \"e12\"} or {\"type\": \"click\", \"id\": 5}  (clicks DOM ref in Chrome or element [id] on Desktop)\n\
+- {\"type\": \"double_click\", \"id\": 5} / {\"type\": \"right_click\", \"id\": 5}\n\
+- {\"type\": \"click_xy\", \"x\": 500, \"y\": 500}  (arbitrary 0..1000 screen point anywhere!)\n\
+- {\"type\": \"type\", \"ref\": \"e5\", \"text\": \"кофейня Косшы\", \"enter\": true}  (or omit `ref` to type into focused field)\n\
+- {\"type\": \"scroll_to\", \"ref\": \"e18\"}  (scrolls DOM element into view)\n\
+- {\"type\": \"scroll\", \"dir\": \"down\", \"amount\": 600, \"id\": 12}  (scrolls over element [id] or page)\n\
+- {\"type\": \"key\", \"key\": \"enter\"} / {\"type\": \"hotkey\", \"keys\": [\"ctrl\", \"a\"]}\n\
+- {\"type\": \"open_url\", \"url\": \"https://2gis.kz\"}  (opens in Chrome CDP browser automatically)\n\
+- {\"type\": \"open_app\", \"app\": \"notepad\"} / {\"type\": \"wait\", \"sec\": 1.2}\n\
 - {\"type\": \"write_note\", \"path\": \"Desktop/notes.md\", \"content\": \"...\", \"append\": false}\n\
 Rules:\n\
-- ALWAYS click elements by their exact `[id]` from the OCR list (100% pixel-accurate!).\n\
-- If you see the info you need (e.g. company name, address, phone) directly in the OCR text, IMMEDIATELY save it via `write_note` and set `\"done\": true`!\n\
-- If `[WARN: Screen did not change]` appears, try a different action (e.g. `open_url` with search query, `scroll`, or `hotkey`).\n\
+- In Chrome CDP mode, use `ref` (e.g. `\"e12\"`) for exact 100%-accurate clicks & typing, and inspect `bodyPreview` + `href` links immediately without unnecessary clicks/scrolls!\n\
+- Outside Chrome, click elements by their `[id]` (or `click_xy` for unlabelled canvas points).\n\
+- As soon as you have all requested information, save files via `write_note` and set `\"done\": true` with a clear `\"summary\"`.\n\
+- If `[WARN: Screen did not change]` appears, switch strategy (e.g. `open_url` with search URL, `scroll`, `scroll_to`, or click a different `ref`/`id`).\n\
 - If login / 2FA / QR / CAPTCHA blocks progress, set `\"pause_for_user\": \"Что нужно сделать\"` and `\"actions\": []`."
 }
 
@@ -145,12 +160,37 @@ pub fn build_pc_ocr_step_prompt(
     if screen_unchanged {
         prompt.push_str("\n[WARN: Screen did not change since previous step! Try a different approach.]\n");
     }
-    prompt.push_str(&format!(
-        "\nОкно: {} ({}x{})\nВидимый текст и элементы на экране (WinRT OCR):\n",
-        meta.active_window, meta.screen_w, meta.screen_h
-    ));
-    for el in meta.elements.iter().take(90) {
-        prompt.push_str(&format!("[{}] \"{}\"\n", el.id, el.name));
+    if meta.mode == "chrome_cdp" {
+        prompt.push_str(&format!(
+            "\nРежим: Chrome DOM (CDP)\nОкно: {}\nURL: {}\n",
+            meta.active_window, meta.page_url
+        ));
+        if !meta.body_preview.is_empty() {
+            prompt.push_str("\nТекст страницы (bodyPreview):\n");
+            let bp: String = meta.body_preview.chars().take(2800).collect();
+            prompt.push_str(&bp);
+            prompt.push('\n');
+        }
+        prompt.push_str("\nЭлементы (DOM refs + UIA):\n");
+        for el in meta.elements.iter().take(95) {
+            if let Some(ref r) = el.dom_ref {
+                if let Some(ref href) = el.href {
+                    prompt.push_str(&format!("[{}] {} \"{}\" -> {}\n", r, el.role, el.name, href));
+                } else {
+                    prompt.push_str(&format!("[{}] {} \"{}\"\n", r, el.role, el.name));
+                }
+            } else {
+                prompt.push_str(&format!("[{}] {} \"{}\"\n", el.id, el.role, el.name));
+            }
+        }
+    } else {
+        prompt.push_str(&format!(
+            "\nРежим: WinRT OCR + UIA\nОкно: {} ({}x{})\nВидимый текст и элементы на экране:\n",
+            meta.active_window, meta.screen_w, meta.screen_h
+        ));
+        for el in meta.elements.iter().take(95) {
+            prompt.push_str(&format!("[{}] {} \"{}\"\n", el.id, el.role, el.name));
+        }
     }
     prompt.push_str(&format!("{}\n", IM_END));
     if thinking {
@@ -433,7 +473,9 @@ mod tests {
                 role: "Button".into(),
                 cx: 100,
                 cy: 200,
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let n = 5;
         let prompt = build_pc_step_prompt("открой файл", &[], &meta, n, true);
@@ -453,8 +495,7 @@ mod tests {
             screen_w: 1920,
             screen_h: 1080,
             active_window: "Проводник".into(),
-            screen_b64: String::new(),
-            elements: vec![],
+            ..Default::default()
         };
         let history = vec![
             PcStepHistory {
@@ -490,9 +531,7 @@ mod tests {
         let meta = PcCaptureMeta {
             screen_w: 800,
             screen_h: 600,
-            active_window: "".into(),
-            screen_b64: String::new(),
-            elements: vec![],
+            ..Default::default()
         };
         let prompt_think = build_pc_step_prompt("тест", &[], &meta, 2, true);
         let prompt_no_think = build_pc_step_prompt("тест", &[], &meta, 2, false);
@@ -504,5 +543,32 @@ mod tests {
         // Non-thinking mode: has both open and close
         assert!(prompt_no_think.contains(THINK_OPEN));
         assert!(prompt_no_think.contains(THINK_CLOSE));
+    }
+
+    #[test]
+    fn test_build_chrome_cdp_prompt_includes_refs_and_body_preview() {
+        let meta = PcCaptureMeta {
+            screen_w: 1920,
+            screen_h: 1080,
+            active_window: "Bastau Coffee — 2ГИС".into(),
+            mode: "chrome_cdp".into(),
+            page_url: "https://2gis.kz/koshy/firm/1".into(),
+            body_preview: "Bastau Coffee\nУлица Лесная поляна, 20".into(),
+            elements: vec![PcElement {
+                id: 1,
+                dom_ref: Some("e1".into()),
+                name: "Instagram".into(),
+                role: "a".into(),
+                href: Some("https://instagram.com/bastau".into()),
+                cx: 300,
+                cy: 400,
+            }],
+            ..Default::default()
+        };
+        let prompt = build_pc_ocr_step_prompt("найди сайт", &[], &meta, false, false);
+        assert!(prompt.contains("Chrome DOM (CDP)"));
+        assert!(prompt.contains("https://2gis.kz/koshy/firm/1"));
+        assert!(prompt.contains("Улица Лесная поляна, 20"));
+        assert!(prompt.contains("[e1] a \"Instagram\" -> https://instagram.com/bastau"));
     }
 }

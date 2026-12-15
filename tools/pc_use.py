@@ -245,9 +245,10 @@ def _run_winrt_ocr_sync(pil_img, mon_left: int, mon_top: int):
 
 
 def cmd_capture_ocr(out_jpg, out_json):
-    """Blazing-fast 0-VRAM Windows 11 WinRT OCR + active-monitor capture."""
+    """Hybrid 0-VRAM eyes: Chrome CDP DOM (bodyPreview + refs + hrefs) OR WinRT OCR + UIA."""
     t0 = time.perf_counter()
     fg = auto.GetForegroundControl()
+    fg_name = fg.Name if fg else ""
     with mss.mss() as sct:
         monitor = pick_active_monitor(sct, fg)
         mon_left, mon_top = monitor["left"], monitor["top"]
@@ -255,32 +256,73 @@ def cmd_capture_ocr(out_jpg, out_json):
         img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
         screen_w, screen_h = img.size
 
-    # Run WinRT OCR on crisp image (cap width at 1920 for ~60-120ms speed while keeping 2K text razor sharp)
-    ocr_scale = min(1920 / screen_w, 1.0)
-    ocr_img = img if ocr_scale >= 0.99 else img.resize((int(screen_w * ocr_scale), int(screen_h * ocr_scale)), Image.Resampling.BILINEAR)
-    raw_els = _run_winrt_ocr_sync(ocr_img, 0, 0)
-    elements = []
-    for el in raw_els:
-        l, t, r, b = el["rect"]
-        rl, rt, rr, rb = int(l / ocr_scale) + mon_left, int(t / ocr_scale) + mon_top, int(r / ocr_scale) + mon_left, int(b / ocr_scale) + mon_top
-        elements.append({
-            "id": el["id"],
-            "name": el["name"],
-            "role": "OCR",
-            "cx": (rl + rr) // 2,
-            "cy": (rt + rb) // 2,
-            "rect": (rl, rt, rr, rb),
-        })
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import chrome_cdp
 
-    # Merge fast UIA interactive controls (icons without text: Close X, Back, Refresh, New Tab, Edit boxes)
+    mode = "ocr_uia"
+    page_url = ""
+    body_preview = ""
+    elements = []
+
+    is_target_chrome = ("chrome" in fg_name.lower()) and ("fq-chat" not in fg_name.lower())
+    snap = chrome_cdp.snapshot_active_tab(fg_name, max_refs=85) if (is_target_chrome and chrome_cdp.is_cdp_open()) else None
+
+    if snap and (len(snap.get("refs") or []) > 0 or len(snap.get("body_preview") or "") > 40):
+        mode = "chrome_cdp"
+        page_url = snap.get("url", "")
+        body_preview = snap.get("body_preview", "")
+        dpr = float(snap.get("dpr") or 1.0)
+        vp_l = float(snap.get("vp_left_css") or 0.0)
+        vp_t = float(snap.get("vp_top_css") or 0.0)
+        for idx, r in enumerate(snap.get("refs") or [], 1):
+            rl = max(mon_left, min(mon_left + screen_w, int((vp_l + r["left_css"]) * dpr)))
+            rt = max(mon_top, min(mon_top + screen_h, int((vp_t + r["top_css"]) * dpr)))
+            rr = max(rl + 2, min(mon_left + screen_w, int((vp_l + r["right_css"]) * dpr)))
+            rb = max(rt + 2, min(mon_top + screen_h, int((vp_t + r["bottom_css"]) * dpr)))
+            el = {
+                "id": idx,
+                "ref": r["ref"],
+                "name": r["name"],
+                "role": r.get("role") or "dom",
+                "cx": (rl + rr) // 2,
+                "cy": (rt + rb) // 2,
+                "rect": (rl, rt, rr, rb),
+            }
+            if r.get("href"):
+                el["href"] = r["href"]
+            elements.append(el)
+
+    # Fallback / supplement with WinRT OCR whenever not in CDP mode OR page has scarce DOM text (canvas/PDF)
+    if mode != "chrome_cdp" or len(body_preview) < 60:
+        ocr_scale = min(1920 / screen_w, 1.0)
+        ocr_img = img if ocr_scale >= 0.99 else img.resize((int(screen_w * ocr_scale), int(screen_h * ocr_scale)), Image.Resampling.BILINEAR)
+        raw_els = _run_winrt_ocr_sync(ocr_img, 0, 0)
+        next_id = len(elements) + 1
+        for el in raw_els:
+            l, t, r, b = el["rect"]
+            rl, rt, rr, rb = int(l / ocr_scale) + mon_left, int(t / ocr_scale) + mon_top, int(r / ocr_scale) + mon_left, int(b / ocr_scale) + mon_top
+            elements.append({
+                "id": next_id,
+                "name": el["name"],
+                "role": "OCR",
+                "cx": (rl + rr) // 2,
+                "cy": (rt + rb) // 2,
+                "rect": (rl, rt, rr, rb),
+            })
+            next_id += 1
+            if len(elements) >= 115:
+                break
+
+    # Merge UIA interactive icons (Close X, Back, Refresh, New Tab, desktop/app buttons)
     try:
-        uia_els = collect_elements(fg, mon_left, mon_top, screen_w, screen_h, max_items=35)
+        uia_els = collect_elements(fg, mon_left, mon_top, screen_w, screen_h, max_items=30)
         next_id = len(elements) + 1
         for u in uia_els:
-            if len(elements) >= 120:
+            if len(elements) >= 125:
                 break
             ux, uy = u["cx"], u["cy"]
-            # Skip if an OCR element already covers this spot
+            if mode == "chrome_cdp" and (uy - mon_top) > 120:
+                continue  # Inside Chrome page content use exact DOM refs instead of duplicate UIA
             if any(abs(e["cx"] - ux) < 28 and abs(e["cy"] - uy) < 20 for e in elements):
                 continue
             elements.append({
@@ -295,7 +337,7 @@ def cmd_capture_ocr(out_jpg, out_json):
     except Exception:
         pass
 
-    # Render live preview 960x540 with Set-of-Mark badges (orange = OCR text, blue = UIA icons/buttons)
+    # Render live preview 960x540 with Set-of-Mark badges (green eN = DOM ref, orange N = OCR, blue N = UIA icon)
     prev_scale = min(960 / screen_w, 540 / screen_h, 1.0)
     prev_w, prev_h = int(screen_w * prev_scale), int(screen_h * prev_scale)
     img_prev = img.resize((prev_w, prev_h), Image.Resampling.BILINEAR)
@@ -310,9 +352,16 @@ def cmd_capture_ocr(out_jpg, out_json):
         dt = int((t - mon_top) * prev_scale)
         dr = int((r - mon_left) * prev_scale)
         db = int((b - mon_top) * prev_scale)
-        col = "#E04F26" if el["role"] == "OCR" else "#2563EB"
+        if el.get("ref"):
+            col = "#059669"
+            lbl = el["ref"]
+        elif el["role"] == "OCR":
+            col = "#E04F26"
+            lbl = str(el["id"])
+        else:
+            col = "#2563EB"
+            lbl = str(el["id"])
         draw.rectangle([dl, dt, dr, db], outline=col, width=1)
-        lbl = str(el["id"])
         pw = draw.textlength(lbl, font=font) + 6
         px, py = max(0, dl), max(0, dt - 13)
         draw.rectangle([px, py, px + pw, py + 13], fill=col)
@@ -330,14 +379,17 @@ def cmd_capture_ocr(out_jpg, out_json):
         "mon_top": mon_top,
         "screen_w": screen_w,
         "screen_h": screen_h,
-        "active_window": fg.Name if fg else "",
+        "active_window": fg_name,
+        "mode": mode,
+        "page_url": page_url,
+        "body_preview": body_preview,
         "screen_b64": screen_b64,
         "img_path": os.path.abspath(out_jpg),
         "elements": [{k: v for k, v in el.items() if k != "rect"} for el in elements],
     }
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False)
-    print(json.dumps({"ok": True, "jpg": out_jpg, "count": len(elements), "ms": ms}))
+    print(json.dumps({"ok": True, "mode": mode, "jpg": out_jpg, "count": len(elements), "ms": ms}))
 
 def cmd_act(elements_json, actions_json):
     with open(elements_json, "r", encoding="utf-8") as f:
@@ -346,7 +398,35 @@ def cmd_act(elements_json, actions_json):
     mon_left = data.get("mon_left", 0)
     mon_top = data.get("mon_top", 0)
     screen_w, screen_h = data["screen_w"], data["screen_h"]
+    fg_name = data.get("active_window", "")
+    mode = data.get("mode", "ocr_uia")
     el_map = {el["id"]: (el["cx"], el["cy"]) for el in data["elements"]}
+    ref_map = {}
+    for el in data["elements"]:
+        if el.get("ref"):
+            ref_map[str(el["ref"])] = str(el["ref"])
+            ref_map[el["id"]] = str(el["ref"])
+            ref_map[str(el["id"])] = str(el["ref"])
+            el_map[str(el["ref"])] = (el["cx"], el["cy"])
+            el_map[str(el["id"])] = (el["cx"], el["cy"])
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import chrome_cdp
+
+    def _resolve_ref(act_dict):
+        cand = act_dict.get("ref")
+        if cand is None:
+            cand = act_dict.get("id")
+        if cand is None:
+            return None
+        s = str(cand).strip()
+        if s in ref_map:
+            return ref_map[s]
+        if cand in ref_map:
+            return ref_map[cand]
+        if s.startswith("e") and s[1:].isdigit():
+            return s
+        return None
     
     if os.path.exists(actions_json):
         with open(actions_json, "r", encoding="utf-8") as f:
@@ -356,7 +436,7 @@ def cmd_act(elements_json, actions_json):
         
     KNOWN_ACTIONS = {
         "click", "double_click", "right_click", "click_xy", "click_target",
-        "type", "key", "hotkey", "scroll",
+        "scroll_to", "type", "key", "hotkey", "scroll",
         "open_url", "open_app", "wait", "write_note",
     }
     img_path = data.get("img_path") or data.get("screen_b64") or ""
@@ -368,14 +448,17 @@ def cmd_act(elements_json, actions_json):
             action = dict(raw_act)
             raw_t = action.get("type") or action.get("action")
             t = raw_t if (isinstance(raw_t, str) and raw_t in KNOWN_ACTIONS) else None
-            # Support shorthand forms like {"open_url": "https://..."}, {"click_target": "Поиск"}, {"type": "текст"}
+            # Support shorthand forms like {"open_url": "https://..."}, {"click": "e12"}, {"type": "текст"}
             if not t:
                 for k in KNOWN_ACTIONS:
                     if k in action:
                         t = k
                         val = action[k]
-                        if k in ("click", "double_click", "right_click") and isinstance(val, int):
-                            action["id"] = val
+                        if k in ("click", "double_click", "right_click", "scroll_to"):
+                            if isinstance(val, str):
+                                action["ref"] = val
+                            elif isinstance(val, int):
+                                action["id"] = val
                         elif k == "click_xy" and isinstance(val, (list, tuple)) and len(val) >= 2:
                             action["x"], action["y"] = val[0], val[1]
                         elif k == "click_target" and isinstance(val, str):
@@ -398,7 +481,6 @@ def cmd_act(elements_json, actions_json):
             if t == "click_target":
                 tgt = str(action.get("target") or "").strip()
                 if tgt and img_path:
-                    sys.path.insert(0, str(Path(__file__).resolve().parent))
                     import holo_eyes
                     loc = holo_eyes.cmd_locate(img_path, tgt)
                     if loc.get("found"):
@@ -410,32 +492,46 @@ def cmd_act(elements_json, actions_json):
                         log.append(f"click_target '{tgt[:28]}' NOT FOUND")
                 else:
                     log.append("skip click_target: missing target/img")
-            elif t == "click":
-                eid = action.get("id")
-                if eid in el_map:
-                    cx, cy = el_map[eid]
-                    pyautogui.click(cx, cy)
-                    log.append(f"clicked [{eid}]")
+            elif t == "scroll_to":
+                ref = _resolve_ref(action)
+                if ref and mode == "chrome_cdp":
+                    ok_cdp, msg = chrome_cdp.cdp_execute_action(action, "scroll_to", ref, fg_name)
+                    log.append(msg if ok_cdp else f"scroll_to fallback: {msg}")
                 else:
-                    log.append(f"skip click: unknown id {eid}")
-            elif t == "double_click":
+                    log.append("scroll_to skipped (no CDP ref)")
+            elif t in ("click", "double_click", "right_click"):
+                ref = _resolve_ref(action)
+                if ref and mode == "chrome_cdp":
+                    ok_cdp, msg = chrome_cdp.cdp_execute_action(action, t, ref, fg_name)
+                    if ok_cdp:
+                        log.append(msg)
+                        continue
                 eid = action.get("id")
+                if eid is None and action.get("ref") is not None:
+                    eid = action.get("ref")
                 if eid in el_map:
                     cx, cy = el_map[eid]
-                    pyautogui.doubleClick(cx, cy)
-                    log.append(f"double_clicked [{eid}]")
-            elif t == "right_click":
-                eid = action.get("id")
-                if eid in el_map:
-                    cx, cy = el_map[eid]
-                    pyautogui.rightClick(cx, cy)
-                    log.append(f"right_clicked [{eid}]")
+                    if t == "click":
+                        pyautogui.click(cx, cy)
+                    elif t == "double_click":
+                        pyautogui.doubleClick(cx, cy)
+                    else:
+                        pyautogui.rightClick(cx, cy)
+                    log.append(f"{t} [{eid}]")
+                else:
+                    log.append(f"skip {t}: unknown id {eid}")
             elif t == "click_xy":
                 x = mon_left + int(action["x"] * screen_w / 1000)
                 y = mon_top + int(action["y"] * screen_h / 1000)
                 pyautogui.click(x, y)
                 log.append(f"clicked_xy ({x},{y})")
             elif t == "type":
+                ref = _resolve_ref(action)
+                if ref and mode == "chrome_cdp":
+                    ok_cdp, msg = chrome_cdp.cdp_execute_action(action, "type", ref, fg_name)
+                    if ok_cdp:
+                        log.append(msg)
+                        continue
                 txt = str(action.get("text", ""))
                 pyperclip.copy(txt)
                 pyautogui.hotkey('ctrl', 'v')
@@ -453,6 +549,14 @@ def cmd_act(elements_json, actions_json):
                     log.append(f"hotkey {keys}")
             elif t == "scroll":
                 eid = action.get("id")
+                ref = _resolve_ref(action)
+                if eid is None and ref in el_map:
+                    eid = ref
+                if mode == "chrome_cdp" and (eid is None or ref):
+                    ok_cdp, msg = chrome_cdp.cdp_execute_action(action, "scroll", ref, fg_name)
+                    if ok_cdp:
+                        log.append(msg)
+                        continue
                 if eid in el_map:
                     pyautogui.moveTo(*el_map[eid])
                 elif "x" in action and "y" in action:
@@ -471,9 +575,13 @@ def cmd_act(elements_json, actions_json):
             elif t == "open_url":
                 u = str(action.get("url", ""))
                 if u:
-                    webbrowser.open(u)
-                    time.sleep(1.5)
-                    log.append(f"opened {u}")
+                    ok_cdp, msg = chrome_cdp.cdp_open_url(u)
+                    if ok_cdp:
+                        log.append(msg)
+                    else:
+                        webbrowser.open(u)
+                        time.sleep(1.5)
+                        log.append(f"opened {u}")
             elif t == "open_app":
                 app = str(action.get("app", ""))
                 if app:

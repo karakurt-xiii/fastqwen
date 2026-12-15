@@ -379,6 +379,8 @@ export interface PcStepItem {
   step: number;
   screen_url: string;
   active_window: string;
+  mode?: string;
+  intent?: string;
   thought: string;
   actions: string[];
   elapsed_ms: number;
@@ -386,7 +388,14 @@ export interface PcStepItem {
 }
 
 export interface PcStreamCallbacks {
-  onStepScreen?: (data: { step: number; screen_url: string; active_window: string; elem_count: number }) => void;
+  onStepScreen?: (data: {
+    step: number;
+    screen_url: string;
+    active_window: string;
+    mode?: string;
+    page_url?: string;
+    elem_count: number;
+  }) => void;
   onStepDone?: (data: PcStepItem) => void;
   onPause?: (data: { step: number; reason: string; screen_url: string }) => void;
   onDone?: (data: { summary: string; steps: number; failsafe?: boolean }) => void;

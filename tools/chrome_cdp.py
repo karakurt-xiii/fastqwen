@@ -1,0 +1,376 @@
+"""Chrome CDP bridge for FastQwen PC Use (DOM refs + bodyPreview + Playwright actions)."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+CDP_PORT = 9222
+CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+PROFILE_DIR = ROOT_DIR / "fq_chrome_profile"
+
+JS_SNAPSHOT = r"""(maxRefs) => {
+  const prev = document.querySelectorAll('[data-fq-ref]');
+  for (const el of prev) el.removeAttribute('data-fq-ref');
+
+  const vw = window.innerWidth || 1;
+  const vh = window.innerHeight || 1;
+  const dpr = window.devicePixelRatio || 1;
+  const borderX = Math.max(0, (window.outerWidth - vw) / 2);
+  const topBar = Math.max(0, window.outerHeight - vh - borderX);
+  const vpLeftCss = (window.screenX || 0) + borderX;
+  const vpTopCss = (window.screenY || 0) + topBar;
+
+  const sel = [
+    'a[href]',
+    'button',
+    'input:not([type="hidden"])',
+    'textarea',
+    'select',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="tab"]',
+    '[role="menuitem"]',
+    '[role="option"]',
+    '[role="textbox"]',
+    '[contenteditable="true"]',
+    '[onclick]',
+    '[tabindex]:not([tabindex="-1"])'
+  ].join(',');
+
+  const nodes = Array.from(document.querySelectorAll(sel));
+  const refs = [];
+  const seenPos = [];
+
+  for (const el of nodes) {
+    if (refs.length >= maxRefs) break;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+      continue;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width < 6 || r.height < 6) continue;
+    if (r.bottom <= 2 || r.top >= vh - 2 || r.right <= 2 || r.left >= vw - 2) continue;
+
+    const cxCss = r.left + r.width / 2;
+    const cyCss = r.top + r.height / 2;
+    if (seenPos.some(p => Math.abs(p[0] - cxCss) < 12 && Math.abs(p[1] - cyCss) < 10)) {
+      continue;
+    }
+
+    let label = (
+      el.getAttribute('aria-label') ||
+      el.getAttribute('placeholder') ||
+      el.getAttribute('title') ||
+      el.innerText ||
+      el.textContent ||
+      el.getAttribute('value') ||
+      ''
+    ).replace(/\s+/g, ' ').trim();
+
+    if (!label && el.tagName === 'INPUT') {
+      label = el.getAttribute('name') || el.getAttribute('type') || 'input';
+    }
+    if (!label && !el.getAttribute('href')) continue;
+    if (label.length > 72) label = label.slice(0, 72) + '...';
+
+    let href = '';
+    if (el.tagName === 'A') {
+      href = el.getAttribute('href') || '';
+      if (href && !href.startsWith('javascript:') && !href.startsWith('#')) {
+        try { href = new URL(href, location.href).href; } catch {}
+      } else {
+        href = '';
+      }
+      if (href.length > 96) href = href.slice(0, 96) + '...';
+    }
+
+    const ref = 'e' + (refs.length + 1);
+    el.setAttribute('data-fq-ref', ref);
+    seenPos.push([cxCss, cyCss]);
+
+    const role = (el.getAttribute('role') || el.tagName.toLowerCase());
+    refs.push({
+      ref,
+      role,
+      name: label || href || role,
+      href,
+      left_css: r.left,
+      top_css: r.top,
+      right_css: r.right,
+      bottom_css: r.bottom,
+    });
+  }
+
+  const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
+  const bodyPreview = rawText
+    .split('\n')
+    .map(l => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 3200);
+
+  return {
+    url: location.href,
+    title: document.title || '',
+    has_focus: document.hasFocus(),
+    dpr,
+    vp_left_css: vpLeftCss,
+    vp_top_css: vpTopCss,
+    body_preview: bodyPreview,
+    refs,
+  };
+}"""
+
+
+def is_cdp_open(port: int = CDP_PORT, timeout: float = 0.08) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def find_chrome_exe() -> Optional[str]:
+    candidates = [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+def launch_chrome_cdp(url: Optional[str] = None, port: int = CDP_PORT) -> bool:
+    if is_cdp_open(port):
+        return True
+    exe = find_chrome_exe()
+    if not exe:
+        return False
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        exe,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={PROFILE_DIR}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if url:
+        cmd.append(url)
+    else:
+        cmd.append("about:blank")
+    subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+    )
+    deadline = time.perf_counter() + 5.0
+    while time.perf_counter() < deadline:
+        if is_cdp_open(port, timeout=0.12):
+            time.sleep(0.25)
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _is_ignored_url(url: str) -> bool:
+    u = (url or "").lower()
+    if not u:
+        return True
+    if u.startswith(("chrome://", "devtools://", "chrome-extension://", "edge://")):
+        return True
+    if "127.0.0.1:8080" in u or "localhost:8080" in u or ":8080" in u and "fq-chat" in u:
+        return True
+    return False
+
+
+def _pick_active_page(browser: Any, fg_title: str = "") -> Any:
+    pages = []
+    for ctx in browser.contexts:
+        for pg in ctx.pages:
+            pages.append(pg)
+    if not pages:
+        return None
+
+    clean_fg = fg_title.replace(" - Google Chrome", "").replace(" — Google Chrome", "").strip().lower()
+    candidates = [p for p in pages if not _is_ignored_url(p.url)]
+    if not candidates:
+        candidates = pages
+
+    if clean_fg and "fq-chat" not in clean_fg:
+        for p in reversed(candidates):
+            try:
+                if clean_fg in (p.title() or "").lower():
+                    return p
+            except Exception:
+                pass
+
+    for p in reversed(candidates):
+        try:
+            if p.evaluate("() => document.hasFocus()"):
+                return p
+        except Exception:
+            pass
+
+    return candidates[-1]
+
+
+def snapshot_active_tab(fg_title: str = "", max_refs: int = 85) -> Optional[Dict[str, Any]]:
+    if not is_cdp_open():
+        return None
+    from playwright.sync_api import sync_playwright
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=1500)
+            page = _pick_active_page(browser, fg_title)
+            if page is None:
+                return None
+            data = page.evaluate(JS_SNAPSHOT, max_refs)
+            return data
+    except Exception:
+        return None
+
+
+def cdp_open_url(url: str) -> Tuple[bool, str]:
+    already = is_cdp_open()
+    if not already:
+        if not launch_chrome_cdp(url):
+            return False, "chrome_cdp launch failed"
+        # Wait briefly for initial navigation to settle
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=2500)
+                page = _pick_active_page(browser)
+                if page is not None:
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=7000)
+                    except Exception:
+                        pass
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return True, f"opened {url} (Chrome CDP)"
+
+    from playwright.sync_api import sync_playwright
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=2000)
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+            target_page = None
+            # Reuse blank tab or current non-FQ-Chat tab? Opening in active non-FQ tab keeps tab bar clean!
+            for p in reversed(ctx.pages):
+                if p.url == "about:blank" or (not _is_ignored_url(p.url) and url.split("/")[2:3] == p.url.split("/")[2:3]):
+                    target_page = p
+                    break
+            if target_page is None:
+                target_page = ctx.new_page()
+            try:
+                target_page.bring_to_front()
+            except Exception:
+                pass
+            target_page.goto(url, wait_until="domcontentloaded", timeout=12000)
+            try:
+                target_page.wait_for_timeout(450)
+            except Exception:
+                pass
+            return True, f"opened {url} (CDP)"
+    except Exception as e:
+        return False, f"cdp open_url err: {e}"
+
+
+def cdp_execute_action(action: Dict[str, Any], t: str, ref: Optional[str], fg_title: str = "") -> Tuple[bool, str]:
+    if not is_cdp_open():
+        return False, "cdp closed"
+    from playwright.sync_api import sync_playwright
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=2000)
+            page = _pick_active_page(browser, fg_title)
+            if page is None:
+                return False, "no CDP page"
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+
+            if ref:
+                loc = page.locator(f'[data-fq-ref="{ref}"]').first
+                if loc.count() == 0:
+                    return False, f"CDP ref {ref} not found on page"
+                if t in ("click", "double_click", "right_click"):
+                    try:
+                        loc.scroll_into_view_if_needed(timeout=1200)
+                    except Exception:
+                        pass
+                    if t == "click":
+                        loc.click(timeout=2500)
+                    elif t == "double_click":
+                        loc.dblclick(timeout=2500)
+                    else:
+                        loc.click(button="right", timeout=2500)
+                    try:
+                        page.wait_for_timeout(350)
+                    except Exception:
+                        pass
+                    return True, f"{t} [{ref}] (DOM)"
+                if t == "type":
+                    txt = str(action.get("text", ""))
+                    loc.click(timeout=2000)
+                    try:
+                        loc.fill(txt, timeout=2000)
+                    except Exception:
+                        page.keyboard.press("Control+a")
+                        page.keyboard.type(txt, delay=10)
+                    if action.get("enter"):
+                        page.keyboard.press("Enter")
+                        try:
+                            page.wait_for_timeout(500)
+                        except Exception:
+                            pass
+                    return True, f"typed '{txt[:24]}' into [{ref}] (DOM)"
+                if t == "scroll_to":
+                    loc.scroll_into_view_if_needed(timeout=2000)
+                    return True, f"scrolled_to [{ref}]"
+
+            if t == "scroll":
+                dy = action.get("dy")
+                if dy is not None:
+                    delta_y = -int(dy) * 140
+                else:
+                    amt = int(action.get("amount", 500))
+                    delta_y = amt if str(action.get("dir", "down")) == "down" else -amt
+                page.mouse.wheel(0, delta_y)
+                page.wait_for_timeout(200)
+                return True, f"CDP scrolled {delta_y}px"
+
+            return False, "unhandled"
+    except Exception as e:
+        return False, f"cdp act err: {e}"
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "open":
+        url = sys.argv[2] if len(sys.argv) > 2 else None
+        ok = launch_chrome_cdp(url)
+        print(json.dumps({"ok": ok, "port": CDP_PORT, "profile": str(PROFILE_DIR)}))
+    elif cmd == "snapshot":
+        snap = snapshot_active_tab()
+        print(json.dumps({"ok": snap is not None, "url": snap.get("url") if snap else "", "refs": len(snap.get("refs", [])) if snap else 0}, ensure_ascii=False))
+    else:
+        print(json.dumps({"open": is_cdp_open(), "chrome_exe": find_chrome_exe()}))

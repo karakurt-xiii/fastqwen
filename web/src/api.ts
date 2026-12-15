@@ -507,6 +507,12 @@ export const api = {
   },
 
   pc: {
+    chromeStatus: () => jsonReq<{ open: boolean; chrome_exe?: string | null }>('/api/pc/chrome/status'),
+    openChromeCdp: () =>
+      jsonReq<{ ok: boolean; port?: number; profile?: string }>('/api/pc/chrome/open', {
+        method: 'POST',
+        body: '{}',
+      }),
     async runStream(
       payload: {
         task: string;

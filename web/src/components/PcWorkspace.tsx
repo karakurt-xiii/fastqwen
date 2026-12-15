@@ -100,6 +100,8 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
   const [summary, setSummary] = useState<string | null>(null)
   const [currentScreenUrl, setCurrentScreenUrl] = useState<string | null>(null)
   const [windowTitle, setWindowTitle] = useState<string | null>(null)
+  const [captureMode, setCaptureMode] = useState<string | null>(null)
+  const [cdpOpen, setCdpOpen] = useState(false)
   const [pauseState, setPauseState] = useState<PauseState | null>(null)
 
   const controllerRef = useRef<AbortController | null>(null)
@@ -123,6 +125,39 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 220)}px`
   }, [task])
+
+  /* ---------------- статус Chrome CDP ---------------- */
+  useEffect(() => {
+    let alive = true
+    const poll = async (): Promise<void> => {
+      try {
+        const res = await api.pc.chromeStatus()
+        if (alive) setCdpOpen(Boolean(res.open))
+      } catch {
+        /* ignore */
+      }
+    }
+    void poll()
+    const id = window.setInterval(() => void poll(), 5000)
+    return () => {
+      alive = false
+      window.clearInterval(id)
+    }
+  }, [])
+
+  const handleOpenChrome = useCallback(async (): Promise<void> => {
+    try {
+      const res = await api.pc.openChromeCdp()
+      setCdpOpen(Boolean(res.ok))
+      onToast(
+        res.ok
+          ? 'Chrome агента (CDP) открыт — можешь войти в нужные аккаунты'
+          : 'Не удалось запустить Chrome CDP',
+      )
+    } catch (e) {
+      onToast(`Ошибка Chrome CDP: ${e instanceof Error ? e.message : 'неизвестно'}`)
+    }
+  }, [onToast])
 
   /* ---------------- напоминание, пока ждём юзера ---------------- */
   useEffect(() => {
@@ -166,7 +201,8 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
           {
             onStepScreen: (d) => {
               setCurrentScreenUrl(d.screen_url)
-              setWindowTitle(d.active_window)
+              setWindowTitle(d.page_url ? `${d.active_window} (${d.page_url})` : d.active_window)
+              if (d.mode) setCaptureMode(d.mode)
             },
             onStepDone: (step) => {
               setSteps((prev) => [...prev, step])
@@ -268,13 +304,38 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[1.2fr_1fr]">
         {/* --- левая колонка: живой экран --- */}
         <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#161614]">
-          <header className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-4 py-3">
-            <h2 className="text-sm font-semibold text-[#EAE7E1]">
-              Живой экран агента
-            </h2>
-            <span className="truncate text-xs text-[#8B877F]">
-              {windowTitle ?? 'окно не определено'}
-            </span>
+          <header className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="shrink-0 text-sm font-semibold text-[#EAE7E1]">
+                Живой экран агента
+              </h2>
+              {captureMode && (
+                <span
+                  className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                    captureMode === 'chrome_cdp'
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : 'bg-[#E04F26]/15 text-[#E04F26]'
+                  }`}
+                >
+                  {captureMode === 'chrome_cdp' ? 'Chrome DOM' : 'OCR+UIA'}
+                </span>
+              )}
+              <span className="truncate text-xs text-[#8B877F]">
+                {windowTitle ?? 'окно не определено'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleOpenChrome()}
+              title="Открыть отдельный профиль Chrome с CDP для агента (логины сохраняются)"
+              className={`shrink-0 rounded-lg border px-2.5 py-1 text-xs transition ${
+                cdpOpen
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : 'border-white/[0.08] bg-[#191916] text-[#CFCBC3] hover:border-white/20'
+              }`}
+            >
+              {cdpOpen ? 'Chrome CDP ✓' : 'Открыть Chrome (CDP)'}
+            </button>
           </header>
 
           <div className="relative min-h-[220px] flex-1 bg-[#111110]">
@@ -292,8 +353,31 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
               />
             ) : (
               <div className="flex h-full min-h-[220px] items-center justify-center px-6 text-center text-sm text-[#8B877F]">
-                Экран появится после запуска — здесь будет скриншот с разметкой
-                элементов [1]…[N]
+                Экран появится после запуска — зелёные [eN] в Chrome DOM, оранжевые [N] OCR и синие [N] иконки
+              </div>
+            )}
+
+            {/* Плавающий Antigravity-style HUD поверх live-экрана */}
+            {(running || steps.length > 0) && (
+              <div className="pointer-events-none absolute inset-x-3 bottom-3 flex items-center justify-center">
+                <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-white/15 bg-[#161614]/90 px-3 py-1.5 text-xs shadow-lg backdrop-blur">
+                  <span className="truncate text-[#EAE7E1]">
+                    {steps.length > 0
+                      ? steps[steps.length - 1].intent ||
+                        steps[steps.length - 1].thought ||
+                        'Выполняется шаг…'
+                      : 'Анализирую экран…'}
+                  </span>
+                  {running && (
+                    <button
+                      type="button"
+                      onClick={handleStop}
+                      className="shrink-0 rounded-full bg-[#C0392B] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#e04838]"
+                    >
+                      Стоп
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -345,6 +429,12 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
                   {step.active_window && (
                     <div className="mt-2 text-[11px] text-[#8B877F]">
                       Окно: <span className="text-[#CFCBC3]">{step.active_window}</span>
+                    </div>
+                  )}
+
+                  {step.intent && (
+                    <div className="mt-2 inline-block rounded bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                      {step.intent}
                     </div>
                   )}
 

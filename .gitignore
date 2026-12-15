@@ -7,6 +7,7 @@ fq_uploads/
 fq_projects/
 fq_code_wiki/
 fq_pc_logs/
+fq_chrome_profile/
 models/
 translator/
 fq_allowed_devices.json
