@@ -189,6 +189,132 @@ def cmd_capture_fast(out_jpg, out_json):
         json.dump(result, f, ensure_ascii=False)
     print(json.dumps({"ok": True, "jpg": out_jpg, "json": out_json}))
 
+
+def _run_winrt_ocr_sync(pil_img, mon_left: int, mon_top: int):
+    """Run native Windows 11 WinRT OCR (ru) on PIL RGB image (~50-120ms, 0 MB VRAM)."""
+    import asyncio
+    from winrt.windows.globalization import Language
+    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import DataWriter
+
+    rgba = pil_img.convert("RGBA")
+    w, h = rgba.size
+    raw_bytes = rgba.tobytes()
+
+    async def _ocr():
+        engine = OcrEngine.try_create_from_language(Language("ru"))
+        if engine is None:
+            engine = OcrEngine.try_create_from_user_profile_languages()
+        if engine is None:
+            return []
+        writer = DataWriter()
+        writer.write_bytes(raw_bytes)
+        ibuf = writer.detach_buffer()
+        sbmp = SoftwareBitmap.create_copy_from_buffer(ibuf, BitmapPixelFormat.RGBA8, w, h)
+        res = await engine.recognize_async(sbmp)
+        items = []
+        idx = 1
+        for line in res.lines:
+            txt = (line.text or "").strip()
+            if not txt:
+                continue
+            words = list(line.words)
+            if not words:
+                continue
+            x1 = min(int(wd.bounding_rect.x) for wd in words)
+            y1 = min(int(wd.bounding_rect.y) for wd in words)
+            x2 = max(int(wd.bounding_rect.x + wd.bounding_rect.width) for wd in words)
+            y2 = max(int(wd.bounding_rect.y + wd.bounding_rect.height) for wd in words)
+            if (x2 - x1) < 4 or (y2 - y1) < 4:
+                continue
+            items.append({
+                "id": idx,
+                "name": txt[:120],
+                "role": "OCR",
+                "cx": mon_left + (x1 + x2) // 2,
+                "cy": mon_top + (y1 + y2) // 2,
+                "rect": (mon_left + x1, mon_top + y1, mon_left + x2, mon_top + y2),
+            })
+            idx += 1
+            if idx > 110:
+                break
+        return items
+
+    return asyncio.run(_ocr())
+
+
+def cmd_capture_ocr(out_jpg, out_json):
+    """Blazing-fast 0-VRAM Windows 11 WinRT OCR + active-monitor capture."""
+    t0 = time.perf_counter()
+    fg = auto.GetForegroundControl()
+    with mss.mss() as sct:
+        monitor = pick_active_monitor(sct, fg)
+        mon_left, mon_top = monitor["left"], monitor["top"]
+        sct_img = sct.grab(monitor)
+        img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+        screen_w, screen_h = img.size
+
+    # Run WinRT OCR on crisp image (cap width at 1920 for ~60-120ms speed while keeping 2K text razor sharp)
+    ocr_scale = min(1920 / screen_w, 1.0)
+    ocr_img = img if ocr_scale >= 0.99 else img.resize((int(screen_w * ocr_scale), int(screen_h * ocr_scale)), Image.Resampling.BILINEAR)
+    raw_els = _run_winrt_ocr_sync(ocr_img, 0, 0)
+    elements = []
+    for el in raw_els:
+        l, t, r, b = el["rect"]
+        rl, rt, rr, rb = int(l / ocr_scale) + mon_left, int(t / ocr_scale) + mon_top, int(r / ocr_scale) + mon_left, int(b / ocr_scale) + mon_top
+        elements.append({
+            "id": el["id"],
+            "name": el["name"],
+            "role": "OCR",
+            "cx": (rl + rr) // 2,
+            "cy": (rt + rb) // 2,
+            "rect": (rl, rt, rr, rb),
+        })
+
+    # Render live preview 960x540 with Set-of-Mark OCR badges for UI
+    prev_scale = min(960 / screen_w, 540 / screen_h, 1.0)
+    prev_w, prev_h = int(screen_w * prev_scale), int(screen_h * prev_scale)
+    img_prev = img.resize((prev_w, prev_h), Image.Resampling.BILINEAR)
+    draw = ImageDraw.Draw(img_prev)
+    try:
+        font = ImageFont.truetype("arial.ttf", 11)
+    except Exception:
+        font = ImageFont.load_default()
+    for el in elements[:60]:
+        l, t, r, b = el["rect"]
+        dl = int((l - mon_left) * prev_scale)
+        dt = int((t - mon_top) * prev_scale)
+        dr = int((r - mon_left) * prev_scale)
+        db = int((b - mon_top) * prev_scale)
+        draw.rectangle([dl, dt, dr, db], outline="#E04F26", width=1)
+        lbl = str(el["id"])
+        pw = draw.textlength(lbl, font=font) + 6
+        px, py = max(0, dl), max(0, dt - 13)
+        draw.rectangle([px, py, px + pw, py + 13], fill="#E04F26")
+        draw.text((px + 3, py), lbl, fill="white", font=font)
+
+    img_prev.save(out_jpg, format="JPEG", quality=75)
+    import base64, io
+    buf = io.BytesIO()
+    img_prev.save(buf, format="JPEG", quality=72)
+    screen_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    ms = int((time.perf_counter() - t0) * 1000)
+    result = {
+        "mon_left": mon_left,
+        "mon_top": mon_top,
+        "screen_w": screen_w,
+        "screen_h": screen_h,
+        "active_window": fg.Name if fg else "",
+        "screen_b64": screen_b64,
+        "img_path": os.path.abspath(out_jpg),
+        "elements": [{k: v for k, v in el.items() if k != "rect"} for el in elements],
+    }
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False)
+    print(json.dumps({"ok": True, "jpg": out_jpg, "count": len(elements), "ms": ms}))
+
 def cmd_act(elements_json, actions_json):
     with open(elements_json, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -353,6 +479,8 @@ if __name__ == "__main__":
         cmd_capture(sys.argv[2], sys.argv[3])
     elif cmd == "capture-fast":
         cmd_capture_fast(sys.argv[2], sys.argv[3])
+    elif cmd == "capture-ocr":
+        cmd_capture_ocr(sys.argv[2], sys.argv[3])
     elif cmd == "act":
         cmd_act(sys.argv[2], sys.argv[3])
     else:

@@ -93,6 +93,77 @@ pub fn pc_system_prompt() -> &'static str {
 
 // ── Prompt builder ───────────────────────────────────────────────────────────
 
+pub fn pc_ocr_system_prompt() -> &'static str {
+    "You are FastQwen PC — a fast, accurate Windows automation agent powered by Qwen 4 35B + Windows 11 native OCR.\n\
+On every step you receive the active window title and a numbered list of ALL visible text elements on screen with their exact IDs `[1]..[N]`.\n\
+Respond with ONLY a single valid JSON object (no markdown, no prose):\n\
+{\"thought\": \"краткая мысль по-русски\", \"actions\": [...], \"done\": false, \"summary\": \"\", \"pause_for_user\": null}\n\
+Available actions (batch 1-4 actions per step for speed!):\n\
+- {\"type\": \"click\", \"id\": 5}  (clicks the exact center of OCR element [5]!)\n\
+- {\"type\": \"double_click\", \"id\": 5}\n\
+- {\"type\": \"type\", \"text\": \"кофейня Косшы\", \"enter\": true}\n\
+- {\"type\": \"key\", \"key\": \"enter\"}\n\
+- {\"type\": \"hotkey\", \"keys\": [\"ctrl\", \"a\"]}\n\
+- {\"type\": \"scroll\", \"dir\": \"down\", \"amount\": 600}\n\
+- {\"type\": \"open_url\", \"url\": \"https://2gis.kz\"}\n\
+- {\"type\": \"open_app\", \"app\": \"notepad\"}\n\
+- {\"type\": \"wait\", \"sec\": 1.5}\n\
+- {\"type\": \"write_note\", \"path\": \"Desktop/notes.md\", \"content\": \"...\", \"append\": false}\n\
+Rules:\n\
+- ALWAYS click elements by their exact `[id]` from the OCR list (100% pixel-accurate!).\n\
+- If you see the info you need (e.g. company name, address, phone) directly in the OCR text, IMMEDIATELY save it via `write_note` and set `\"done\": true`!\n\
+- If `[WARN: Screen did not change]` appears, try a different action (e.g. `open_url` with search query, `scroll`, or `hotkey`).\n\
+- If login / 2FA / QR / CAPTCHA blocks progress, set `\"pause_for_user\": \"Что нужно сделать\"` and `\"actions\": []`."
+}
+
+pub fn build_pc_ocr_step_prompt(
+    task: &str,
+    history: &[PcStepHistory],
+    meta: &PcCaptureMeta,
+    screen_unchanged: bool,
+    thinking: bool,
+) -> String {
+    let mut prompt = format!(
+        "{}system\n{}{}\n",
+        IM_START,
+        pc_ocr_system_prompt(),
+        IM_END
+    );
+    prompt.push_str(&format!("{}user\nЗадача: {}\n", IM_START, task));
+    if !history.is_empty() {
+        prompt.push_str("\nПоследние шаги:\n");
+        let start = history.len().saturating_sub(4);
+        for h in &history[start..] {
+            prompt.push_str(&format!(
+                "Шаг {}: {} -> {}\n",
+                h.step,
+                h.thought,
+                h.action_log.join(", ")
+            ));
+        }
+    }
+    if screen_unchanged {
+        prompt.push_str("\n[WARN: Screen did not change since previous step! Try a different approach.]\n");
+    }
+    prompt.push_str(&format!(
+        "\nОкно: {} ({}x{})\nВидимый текст и элементы на экране (WinRT OCR):\n",
+        meta.active_window, meta.screen_w, meta.screen_h
+    ));
+    for el in meta.elements.iter().take(90) {
+        prompt.push_str(&format!("[{}] \"{}\"\n", el.id, el.name));
+    }
+    prompt.push_str(&format!("{}\n", IM_END));
+    if thinking {
+        prompt.push_str(&format!("{}assistant\n{}\n", IM_START, THINK_OPEN));
+    } else {
+        prompt.push_str(&format!(
+            "{}assistant\n{}\n\n{}\n\n",
+            IM_START, THINK_OPEN, THINK_CLOSE
+        ));
+    }
+    prompt
+}
+
 pub fn pc_text_system_prompt() -> &'static str {
     "You are FastQwen PC — an intelligent Windows automation brain (Qwen 4 35B) paired with a fast visual grounding eye (Holo-3.1-4B).\n\
 On every step you receive a concise text report of what is currently on the user's screen.\n\
