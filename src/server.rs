@@ -4206,11 +4206,13 @@ fn handle_pc_routes(
         let mut final_summary = String::new();
         let mut failsafe_triggered = false;
 
-        // Launch Holo-3.1-4B fast eyes on CUDA :8081 (pausing Qwen 4 expert VRAM cache cleanly)
+        // Launch Holo-3.1-4B fast eyes on CUDA :8081 (suspend & park Qwen 4 expert cache cleanly so Qwen 4 runs safely on DDR4!)
         let _ = eng.suspend_expert_cache_vram();
+        let mut parked_cache = eng.expert_cache.take();
         let holo_guard = start_holo_server();
         let use_holo = holo_guard.is_some();
         if !use_holo {
+            eng.expert_cache = parked_cache.take();
             let _ = eng.resume_expert_cache_vram();
         }
         append_pc_log(&format!("HOLO_EYES active={}", use_holo));
@@ -4253,6 +4255,7 @@ fn handle_pc_routes(
                     append_pc_log(&format!("STEP {} ERROR {}", step, msg));
                     let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
                     drop(holo_guard);
+                    eng.expert_cache = parked_cache.take();
                     let _ = eng.resume_expert_cache_vram();
                     return Ok(());
                 }
@@ -4261,6 +4264,7 @@ fn handle_pc_routes(
                     append_pc_log(&format!("STEP {} ERROR {}", step, msg));
                     let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
                     drop(holo_guard);
+                    eng.expert_cache = parked_cache.take();
                     let _ = eng.resume_expert_cache_vram();
                     return Ok(());
                 }
@@ -4285,6 +4289,7 @@ fn handle_pc_routes(
             ) {
                 append_pc_log(&format!("STEP {} ABORTED by client", step));
                 drop(holo_guard);
+                eng.expert_cache = parked_cache.take();
                 let _ = eng.resume_expert_cache_vram();
                 return Ok(());
             }
@@ -4435,6 +4440,7 @@ fn handle_pc_routes(
                         .to_string(),
                     );
                     drop(holo_guard);
+                    eng.expert_cache = parked_cache.take();
                     let _ = eng.resume_expert_cache_vram();
                     return Ok(());
                 }
@@ -4530,6 +4536,7 @@ fn handle_pc_routes(
             ) {
                 append_pc_log(&format!("STEP {} ABORTED by client", step));
                 drop(holo_guard);
+                eng.expert_cache = parked_cache.take();
                 let _ = eng.resume_expert_cache_vram();
                 return Ok(());
             }
@@ -4541,6 +4548,7 @@ fn handle_pc_routes(
         }
 
         drop(holo_guard);
+        eng.expert_cache = parked_cache.take();
         let _ = eng.resume_expert_cache_vram();
 
         let _ = send_sse_event(
