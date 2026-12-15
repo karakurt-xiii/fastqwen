@@ -51,6 +51,8 @@ pub struct PcDecision {
     #[serde(default)]
     pub intent: String,
     #[serde(default)]
+    pub memory: String,
+    #[serde(default)]
     pub actions: Vec<Value>,
     #[serde(default)]
     pub done: bool,
@@ -111,7 +113,7 @@ On every step you receive EITHER:\n\
 - Chrome DOM mode (`chrome_cdp`): exact page URL, full `bodyPreview` text (including scrolled content!), and interactive DOM `refs` (`e1..eN` with links `-> href`).\n\
 - Desktop OCR+UIA mode (`ocr_uia`): all visible text lines and clickable icon controls `[1]..[N]`.\n\
 Respond with ONLY a single valid JSON object (no markdown, no prose):\n\
-{\"thought\": \"краткая мысль по-русски\", \"intent\": \"короткое действие для HUD\", \"actions\": [...], \"done\": false, \"summary\": \"\", \"pause_for_user\": null}\n\
+{\"thought\": \"краткая мысль по-русски\", \"intent\": \"короткое действие для HUD\", \"memory\": \"краткие заметки/прогресс между шагами (опц.)\", \"actions\": [...], \"done\": false, \"summary\": \"\", \"pause_for_user\": null}\n\
 Available actions (batch 1-5 actions per step for speed!):\n\
 - {\"type\": \"click\", \"ref\": \"e12\"} or {\"type\": \"click\", \"id\": 5}  (clicks DOM ref in Chrome or element [id] on Desktop)\n\
 - {\"type\": \"double_click\", \"id\": 5} / {\"type\": \"right_click\", \"id\": 5}\n\
@@ -134,6 +136,7 @@ Rules:\n\
 pub fn build_pc_ocr_step_prompt(
     task: &str,
     history: &[PcStepHistory],
+    memory: &str,
     meta: &PcCaptureMeta,
     screen_unchanged: bool,
     thinking: bool,
@@ -145,6 +148,10 @@ pub fn build_pc_ocr_step_prompt(
         IM_END
     );
     prompt.push_str(&format!("{}user\nЗадача: {}\n", IM_START, task));
+    if !memory.trim().is_empty() {
+        let mem: String = memory.trim().chars().take(600).collect();
+        prompt.push_str(&format!("\nПамять (заметки):\n{}\n", mem));
+    }
     if !history.is_empty() {
         prompt.push_str("\nПоследние шаги:\n");
         let start = history.len().saturating_sub(4);
@@ -158,7 +165,7 @@ pub fn build_pc_ocr_step_prompt(
         }
     }
     if screen_unchanged {
-        prompt.push_str("\n[WARN: Screen did not change since previous step! Try a different approach.]\n");
+        prompt.push_str("\n[WARN: Screen did NOT change after your last action! DO NOT repeat the same click/scroll — pick a DIFFERENT ref/id, scroll a different panel, or use open_url.]\n");
     }
     if meta.mode == "chrome_cdp" {
         prompt.push_str(&format!(
@@ -166,13 +173,13 @@ pub fn build_pc_ocr_step_prompt(
             meta.active_window, meta.page_url
         ));
         if !meta.body_preview.is_empty() {
-            prompt.push_str("\nТекст страницы (bodyPreview):\n");
-            let bp: String = meta.body_preview.chars().take(2800).collect();
+            prompt.push_str("\nТекст страницы:\n");
+            let bp: String = meta.body_preview.chars().take(750).collect();
             prompt.push_str(&bp);
             prompt.push('\n');
         }
         prompt.push_str("\nЭлементы (DOM refs + UIA):\n");
-        for el in meta.elements.iter().take(95) {
+        for el in meta.elements.iter().take(38) {
             if let Some(ref r) = el.dom_ref {
                 if let Some(ref href) = el.href {
                     prompt.push_str(&format!("[{}] {} \"{}\" -> {}\n", r, el.role, el.name, href));
@@ -188,7 +195,7 @@ pub fn build_pc_ocr_step_prompt(
             "\nРежим: WinRT OCR + UIA\nОкно: {} ({}x{})\nВидимый текст и элементы на экране:\n",
             meta.active_window, meta.screen_w, meta.screen_h
         ));
-        for el in meta.elements.iter().take(95) {
+        for el in meta.elements.iter().take(60) {
             prompt.push_str(&format!("[{}] {} \"{}\"\n", el.id, el.role, el.name));
         }
     }
@@ -565,7 +572,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let prompt = build_pc_ocr_step_prompt("найди сайт", &[], &meta, false, false);
+        let prompt = build_pc_ocr_step_prompt("найди сайт", &[], "", &meta, false, false);
         assert!(prompt.contains("Chrome DOM (CDP)"));
         assert!(prompt.contains("https://2gis.kz/koshy/firm/1"));
         assert!(prompt.contains("Улица Лесная поляна, 20"));

@@ -92,7 +92,7 @@ JS_SNAPSHOT = r"""(maxRefs) => {
       } else {
         href = '';
       }
-      if (href.length > 96) href = href.slice(0, 96) + '...';
+      if (href.length > 58) href = href.slice(0, 58) + '...';
     }
 
     const ref = 'e' + (refs.length + 1);
@@ -113,12 +113,18 @@ JS_SNAPSHOT = r"""(maxRefs) => {
   }
 
   const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
-  const bodyPreview = rawText
-    .split('\n')
-    .map(l => l.replace(/\s+/g, ' ').trim())
-    .filter(Boolean)
-    .join('\n')
-    .slice(0, 3200);
+  const seenLines = new Set();
+  const bodyLines = [];
+  let totalChars = 0;
+  for (const raw of rawText.split('\n')) {
+    const line = raw.replace(/\s+/g, ' ').trim();
+    if (!line || seenLines.has(line)) continue;
+    seenLines.add(line);
+    bodyLines.push(line);
+    totalChars += line.length + 1;
+    if (totalChars >= 750) break;
+  }
+  const bodyPreview = bodyLines.join('\n').slice(0, 750);
 
   return {
     url: location.href,
@@ -357,7 +363,7 @@ def _pick_active_page(browser: Any, fg_title: str = "") -> Any:
     return candidates[-1]
 
 
-def snapshot_active_tab(fg_title: str = "", max_refs: int = 85) -> Optional[Dict[str, Any]]:
+def snapshot_active_tab(fg_title: str = "", max_refs: int = 35) -> Optional[Dict[str, Any]]:
     if not is_cdp_open():
         return None
     from playwright.sync_api import sync_playwright
@@ -492,11 +498,78 @@ def cdp_execute_action(action: Dict[str, Any], t: str, ref: Optional[str], fg_ti
                 if dy is not None:
                     delta_y = -int(dy) * 140
                 else:
-                    amt = int(action.get("amount", 500))
+                    amt = int(action.get("amount", 600))
                     delta_y = amt if str(action.get("dir", "down")) == "down" else -amt
+                res = page.evaluate(
+                    """({ref, deltaY}) => {
+                      const isScrollable = (el) => {
+                        if (!el || el.nodeType !== 1) return false;
+                        const st = window.getComputedStyle(el);
+                        if (!st) return false;
+                        if (st.overflowY === 'visible') return false;
+                        return el.scrollHeight > el.clientHeight + 20;
+                      };
+                      let target = null;
+                      let wheelX = Math.round(window.innerWidth * 0.22);
+                      let wheelY = Math.round(window.innerHeight * 0.5);
+                      if (ref) {
+                        const node = document.querySelector('[data-fq-ref="' + ref + '"]');
+                        if (node) {
+                          const nr = node.getBoundingClientRect();
+                          wheelX = Math.round(nr.left + nr.width / 2);
+                          wheelY = Math.round(nr.top + nr.height / 2);
+                          let cur = node;
+                          while (cur && cur !== document.body) {
+                            if (isScrollable(cur)) { target = cur; break; }
+                            cur = cur.parentElement;
+                          }
+                        }
+                      }
+                      if (!target) {
+                        const se = document.scrollingElement || document.documentElement;
+                        if (se && se.scrollHeight > se.clientHeight + 24) {
+                          target = se;
+                        }
+                      }
+                      if (!target) {
+                        let best = null, bestScore = 0;
+                        for (const el of document.querySelectorAll('div, section, main, aside, ul')) {
+                          if (!isScrollable(el)) continue;
+                          const r = el.getBoundingClientRect();
+                          if (r.width < 150 || r.height < 150) continue;
+                          if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) continue;
+                          const score = r.height * Math.min(el.scrollHeight, 6000);
+                          if (score > bestScore) { bestScore = score; best = el; }
+                        }
+                        target = best;
+                      }
+                      if (target) {
+                        const before = Math.round(target.scrollTop);
+                        target.scrollBy({top: deltaY, behavior: 'instant'});
+                        const after = Math.round(target.scrollTop);
+                        if (after !== before) {
+                          const maxScroll = Math.round(target.scrollHeight - target.clientHeight);
+                          return {ok: true, before, after, maxScroll};
+                        }
+                        const tr = target.getBoundingClientRect();
+                        if (tr.width > 50 && tr.height > 50) {
+                          wheelX = Math.round(tr.left + tr.width / 2);
+                          wheelY = Math.round(tr.top + tr.height / 2);
+                        }
+                      }
+                      return {ok: false, wheelX, wheelY};
+                    }""",
+                    {"ref": ref, "deltaY": delta_y},
+                )
+                page.wait_for_timeout(250)
+                if res and res.get("ok"):
+                    return True, f"CDP scrolled {res['before']}->{res['after']}/{res['maxScroll']}px"
+                wx = int((res or {}).get("wheelX") or 300)
+                wy = int((res or {}).get("wheelY") or 500)
+                page.mouse.move(wx, wy)
                 page.mouse.wheel(0, delta_y)
-                page.wait_for_timeout(200)
-                return True, f"CDP scrolled {delta_y}px"
+                page.wait_for_timeout(250)
+                return True, f"CDP wheel ({wx},{wy}) {delta_y}px"
 
             return False, "unhandled"
     except Exception as e:

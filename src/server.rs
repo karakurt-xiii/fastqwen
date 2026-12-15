@@ -4257,6 +4257,7 @@ fn handle_pc_routes(
         let mut final_summary = String::new();
         let mut failsafe_triggered = false;
         let mut prev_ocr_sig = String::new();
+        let mut agent_memory = String::new();
 
         append_pc_log("PC_MODE winrt_ocr=true vram_cache=full");
 
@@ -4350,7 +4351,7 @@ fn handle_pc_routes(
             let screen_unchanged = !prev_ocr_sig.is_empty() && ocr_sig == prev_ocr_sig;
             prev_ocr_sig = ocr_sig;
 
-            let prompt_str = build_pc_ocr_step_prompt(&task, &history, &meta, screen_unchanged, thinking);
+            let prompt_str = build_pc_ocr_step_prompt(&task, &history, &agent_memory, &meta, screen_unchanged, thinking);
             let vis_ms = 0u64;
 
             let prompt_ids = tok.encode(&prompt_str, false);
@@ -4431,6 +4432,10 @@ fn handle_pc_routes(
                     continue;
                 }
             };
+
+            if !decision.memory.trim().is_empty() {
+                agent_memory = decision.memory.trim().to_string();
+            }
 
             if let Some(ref reason) = decision.pause_for_user {
                 if !reason.trim().is_empty() {
