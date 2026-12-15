@@ -129,7 +129,8 @@ Rules:\n\
 - In Chrome CDP mode, use `ref` (e.g. `\"e12\"`) for exact 100%-accurate clicks & typing, and inspect `bodyPreview` + `href` links immediately without unnecessary clicks/scrolls!\n\
 - Outside Chrome, click elements by their `[id]` (or `click_xy` for unlabelled canvas points).\n\
 - As soon as you have all requested information, save files via `write_note` and set `\"done\": true` with a clear `\"summary\"`.\n\
-- If `[WARN: Screen did not change]` appears, switch strategy (e.g. `open_url` with search URL, `scroll`, `scroll_to`, or click a different `ref`/`id`).\n\
+- On multi-item research tasks, keep collected items in `\"memory\"` (or save incrementally with `write_note(..., \"append\": true)`), and use `open_url(\"https://www.google.com/search?q=...\")` directly when web verification is needed.\n\
+- If `[WARN: Screen did not change]` appears, NEVER repeat the same click/scroll — pick a DIFFERENT ref/id, scroll a panel, or use `open_url`.\n\
 - If login / 2FA / QR / CAPTCHA blocks progress, set `\"pause_for_user\": \"Что нужно сделать\"` and `\"actions\": []`."
 }
 
@@ -179,7 +180,7 @@ pub fn build_pc_ocr_step_prompt(
             prompt.push('\n');
         }
         prompt.push_str("\nЭлементы (DOM refs + UIA):\n");
-        for el in meta.elements.iter().take(38) {
+        for el in meta.elements.iter().take(48) {
             if let Some(ref r) = el.dom_ref {
                 if let Some(ref href) = el.href {
                     prompt.push_str(&format!("[{}] {} \"{}\" -> {}\n", r, el.role, el.name, href));

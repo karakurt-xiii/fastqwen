@@ -4257,6 +4257,7 @@ fn handle_pc_routes(
         let mut final_summary = String::new();
         let mut failsafe_triggered = false;
         let mut prev_ocr_sig = String::new();
+        let mut last_action_sig = String::new();
         let mut agent_memory = String::new();
 
         append_pc_log("PC_MODE winrt_ocr=true vram_cache=full");
@@ -4458,7 +4459,16 @@ fn handle_pc_routes(
             let mut act_ms = 0u64;
             let mut act_ok = true;
             let mut act_log: Vec<String> = Vec::new();
-            if !decision.actions.is_empty() {
+            let cur_action_sig = serde_json::to_string(&decision.actions).unwrap_or_default();
+            let is_stuck_repeat = screen_unchanged
+                && !decision.done
+                && !cur_action_sig.is_empty()
+                && cur_action_sig == last_action_sig;
+            last_action_sig = cur_action_sig;
+            if is_stuck_repeat {
+                act_ok = false;
+                act_log.push("BLOCKED_REPEAT: экран не изменился — НЕ повторяй то же действие, выбери другой ref/id, scroll или open_url!".to_string());
+            } else if !decision.actions.is_empty() {
                 let t_act = Instant::now();
                 let act_json_path = pc_dir.join(format!("act_step_{}.json", step));
                 let _ = fs::write(&act_json_path, serde_json::to_string(&decision.actions)?);
