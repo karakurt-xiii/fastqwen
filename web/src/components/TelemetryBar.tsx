@@ -2,8 +2,8 @@ import React, { useState } from 'react';
 import { ChatsIcon, FgMarkIcon, MemoryIcon, PlusIcon } from './Icons';
 
 interface TelemetryBarProps {
-  workspaceTab: 'chat' | 'code';
-  onChangeWorkspaceTab: (tab: 'chat' | 'code') => void;
+  workspaceTab: 'chat' | 'code' | 'pc';
+  onChangeWorkspaceTab: (tab: 'chat' | 'code' | 'pc') => void;
   title: string;
   onRenameTitle: (newTitle: string) => void;
   activeTokens: number;
@@ -110,6 +110,17 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
           >
             Код
           </button>
+          <button
+            type="button"
+            onClick={() => onChangeWorkspaceTab('pc')}
+            className={`h-7 px-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+              workspaceTab === 'pc'
+                ? 'bg-[#E04F26] text-[#111110]'
+                : 'text-[#8B877F] hover:text-[#EAE7E1]'
+            }`}
+          >
+            ПК
+          </button>
         </div>
 
         <div className="w-[1px] h-4 bg-white/[0.08] mx-0.5 hidden sm:block" />
@@ -148,7 +159,7 @@ export const TelemetryBar: React.FC<TelemetryBarProps> = ({
           </div>
         ) : (
           <span className="text-[12.5px] font-mono text-[#A8A49C] truncate hidden sm:inline">
-            FastQwen Code
+            {workspaceTab === 'pc' ? 'FastQwen PC Use' : 'FastQwen Code'}
           </span>
         )}
       </div>

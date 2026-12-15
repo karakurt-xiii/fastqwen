@@ -371,3 +371,24 @@ export interface CodeStreamCallbacks {
   onDone?: (data: { session: CodeChatSession; tok_s: number; checkpoint?: CheckpointMeta | null }) => void;
   onError?: (err: Error) => void;
 }
+
+// ============================================================================
+// FastQwen PC (Universal Computer Use Types)
+// ============================================================================
+export interface PcStepItem {
+  step: number;
+  screen_url: string;
+  active_window: string;
+  thought: string;
+  actions: string[];
+  elapsed_ms: number;
+  ok: boolean;
+}
+
+export interface PcStreamCallbacks {
+  onStepScreen?: (data: { step: number; screen_url: string; active_window: string; elem_count: number }) => void;
+  onStepDone?: (data: PcStepItem) => void;
+  onPause?: (data: { step: number; reason: string; screen_url: string }) => void;
+  onDone?: (data: { summary: string; steps: number; failsafe?: boolean }) => void;
+  onError?: (err: Error) => void;
+}

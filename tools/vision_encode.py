@@ -222,8 +222,97 @@ def encode_image(mmproj_path: str, image_path: str, out_path: str, max_dim: int 
     print(f"OK n_vis={n_vis} dim={out_dim} grid={grid_h}x{grid_w} time={time.time()-t0:.2f}s device={device}")
 
 
+def run_daemon(mmproj_path: str):
+    """Persistent vision encoder: keeps mmproj tensors in CPU RAM (0 VRAM idle),
+    runs each request on CUDA FP16 Tensor Cores and frees VRAM immediately."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    t0 = time.time()
+    kv, tensors = load_gguf_tensors(mmproj_path)
+    print(f"READY device={device} load_s={time.time()-t0:.2f}", flush=True)
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line or line == "QUIT":
+            break
+        parts = line.split("\t")
+        if len(parts) < 2:
+            print("ERR bad_args", flush=True)
+            continue
+        img_path, out_path = parts[0], parts[1]
+        try:
+            ts = time.time()
+            with torch.no_grad():
+                encode_with_loaded(kv, tensors, img_path, out_path, device, dtype)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            print(f"OK time={time.time()-ts:.2f}s", flush=True)
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            print(f"ERR {exc}", flush=True)
+
+
+def encode_with_loaded(kv, tensors, img_path: str, out_path: str, device, dtype):
+    patch_size = int(kv.get("clip.vision.patch_size", 16))
+    merge_size = int(kv.get("clip.vision.spatial_merge_size", 2))
+    dim = int(kv.get("clip.vision.embedding_length", 1152))
+    n_heads = int(kv.get("clip.vision.attention.head_count", 16))
+    n_layers = int(kv.get("clip.vision.block_count", 27))
+    eps = float(kv.get("clip.vision.attention.layer_norm_epsilon", 1e-6))
+    head_dim = dim // n_heads
+
+    img_t, grid_h, grid_w = preprocess_image(img_path, patch_size, merge_size)
+    img_t = img_t.to(device=device, dtype=dtype)
+    patches = img_t.unfold(1, patch_size, patch_size).unfold(2, patch_size, patch_size)
+    patches = patches.permute(1, 2, 0, 3, 4).contiguous().view(grid_h * grid_w, 3 * patch_size * patch_size)
+
+    w0 = tensors["v.patch_embd.weight"].to(device=device, dtype=dtype).view(dim, -1)
+    w1 = tensors["v.patch_embd.weight.1"].to(device=device, dtype=dtype).view(dim, -1)
+    b_pe = tensors["v.patch_embd.bias"].to(device=device, dtype=dtype)
+    x = F.linear(patches, w0) + F.linear(patches, w1) + b_pe
+
+    pos_emb = tensors["v.position_embd.weight"].to(device=device, dtype=dtype)
+    pos_side = int(round(math.sqrt(pos_emb.shape[0])))
+    pos_2d = pos_emb.view(pos_side, pos_side, dim).permute(2, 0, 1).unsqueeze(0)
+    pos_interp = F.interpolate(pos_2d.float(), size=(grid_h, grid_w), mode="bilinear", align_corners=True)
+    pos_interp = pos_interp.squeeze(0).permute(1, 2, 0).reshape(grid_h * grid_w, dim).to(dtype)
+    x = (x + pos_interp).unsqueeze(0)
+
+    cos, sin = build_2d_rope(grid_h, grid_w, head_dim, device, dtype)
+    for l in range(n_layers):
+        p = f"v.blk.{l}"
+        ln1_w = tensors[f"{p}.ln1.weight"].to(device=device, dtype=dtype)
+        ln1_b = tensors[f"{p}.ln1.bias"].to(device=device, dtype=dtype)
+        h_norm = F.layer_norm(x, (dim,), ln1_w, ln1_b, eps)
+        qkv_w = tensors[f"{p}.attn_qkv.weight"].to(device=device, dtype=dtype)
+        qkv_b = tensors[f"{p}.attn_qkv.bias"].to(device=device, dtype=dtype)
+        q, k, v = F.linear(h_norm, qkv_w, qkv_b).chunk(3, dim=-1)
+        bsz, seqlen, _ = q.shape
+        q = apply_rope(q.view(bsz, seqlen, n_heads, head_dim).transpose(1, 2), cos, sin)
+        k = apply_rope(k.view(bsz, seqlen, n_heads, head_dim).transpose(1, 2), cos, sin)
+        v = v.view(bsz, seqlen, n_heads, head_dim).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(bsz, seqlen, dim)
+        x = x + F.linear(attn, tensors[f"{p}.attn_out.weight"].to(device=device, dtype=dtype), tensors[f"{p}.attn_out.bias"].to(device=device, dtype=dtype))
+        h2 = F.layer_norm(x, (dim,), tensors[f"{p}.ln2.weight"].to(device=device, dtype=dtype), tensors[f"{p}.ln2.bias"].to(device=device, dtype=dtype), eps)
+        ffn = F.linear(F.gelu(F.linear(h2, tensors[f"{p}.ffn_up.weight"].to(device=device, dtype=dtype), tensors[f"{p}.ffn_up.bias"].to(device=device, dtype=dtype))), tensors[f"{p}.ffn_down.weight"].to(device=device, dtype=dtype), tensors[f"{p}.ffn_down.bias"].to(device=device, dtype=dtype))
+        x = x + ffn
+
+    x = F.layer_norm(x, (dim,), tensors["v.post_ln.weight"].to(device=device, dtype=dtype), tensors["v.post_ln.bias"].to(device=device, dtype=dtype), eps)
+    mh, mw = grid_h // merge_size, grid_w // merge_size
+    x = x.view(mh, merge_size, mw, merge_size, dim).permute(0, 2, 1, 3, 4).reshape(mh * mw, merge_size * merge_size * dim)
+    out = F.linear(F.gelu(F.linear(x, tensors["mm.0.weight"].to(device=device, dtype=dtype), tensors["mm.0.bias"].to(device=device, dtype=dtype))), tensors["mm.2.weight"].to(device=device, dtype=dtype), tensors["mm.2.bias"].to(device=device, dtype=dtype))
+    out_f32 = out.float().cpu().contiguous().numpy()
+    n_vis, out_dim = out_f32.shape
+    with open(out_path, "wb") as f:
+        f.write(struct.pack("<II", n_vis, out_dim))
+        f.write(out_f32.tobytes())
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 4:
-        print("Usage: vision_encode.py <mmproj.gguf> <image> <out.vis>", file=sys.stderr)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--daemon":
+        run_daemon(sys.argv[2])
+    elif len(sys.argv) >= 4:
+        encode_image(sys.argv[1], sys.argv[2], sys.argv[3])
+    else:
+        print("Usage: vision_encode.py <mmproj.gguf> <image> <out.vis> | --daemon <mmproj.gguf>", file=sys.stderr)
         sys.exit(2)
-    encode_image(sys.argv[1], sys.argv[2], sys.argv[3])

@@ -6,6 +6,7 @@ fq_worlds/
 fq_uploads/
 fq_projects/
 fq_code_wiki/
+fq_pc_logs/
 models/
 translator/
 fq_allowed_devices.json

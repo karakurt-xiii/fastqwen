@@ -505,4 +505,71 @@ export const api = {
       }
     },
   },
+
+  pc: {
+    async runStream(
+      payload: {
+        task: string;
+        max_steps?: number;
+        thinking?: boolean;
+        history?: { step: number; active_window: string; thought: string; action_log: string[] }[];
+      },
+      callbacks: import('./types').PcStreamCallbacks,
+      signal: AbortSignal,
+    ): Promise<void> {
+      const res = await fetch('/api/pc/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      });
+      if (!res.ok || !res.body) {
+        const txt = await res.text().catch(() => res.statusText);
+        throw new Error(`PC stream HTTP ${res.status}: ${txt}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      const dispatch = (block: string) => {
+        let ev = 'message';
+        const lines: string[] = [];
+        for (const raw of block.split(/\r?\n/)) {
+          if (raw.startsWith('event:')) ev = raw.slice(6).trim();
+          else if (raw.startsWith('data:')) lines.push(raw.slice(5).trim());
+        }
+        if (lines.length === 0) return;
+        try {
+          const parsed = JSON.parse(lines.join('\n'));
+          if (ev === 'step_screen') callbacks.onStepScreen?.(parsed);
+          else if (ev === 'step_done') callbacks.onStepDone?.(parsed);
+          else if (ev === 'pause') callbacks.onPause?.(parsed);
+          else if (ev === 'done') callbacks.onDone?.(parsed);
+          else if (ev === 'error') callbacks.onError?.(new Error(parsed.error || 'PC agent error'));
+        } catch {
+          // ignore partial fragment
+        }
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buffer.indexOf('\n\n')) !== -1) {
+            const chunk = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            if (chunk.trim()) dispatch(chunk);
+          }
+        }
+        if (buffer.trim()) dispatch(buffer);
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          callbacks.onError?.(err as Error);
+        }
+        throw err;
+      } finally {
+        reader.releaseLock();
+      }
+    },
+  },
 };

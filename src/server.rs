@@ -9,6 +9,9 @@ use crate::code_wiki::{
     FileDiffEntry,
 };
 use crate::engine::Qwen4Engine;
+use crate::pc_agent::{
+    append_pc_log, build_pc_step_prompt, parse_pc_decision, PcCaptureMeta, PcStepHistory,
+};
 use crate::ffi::fg_cuda_mem_info;
 use crate::mtp::MtpHead;
 use crate::rag::{
@@ -1304,6 +1307,11 @@ fn handle_client(
             code_projects,
             draft_k,
         );
+    }
+
+    // --- 1.7. FastQwen PC Computer Use Endpoints (/api/pc/*) ---
+    if path.starts_with("/api/pc") {
+        return handle_pc_routes(method, path, &body, &mut stream, eng, mtp_head, tok, draft_k);
     }
 
     // --- 1.5. Karpathy LLM Wiki Endpoints (/api/wiki) ---
@@ -3947,6 +3955,459 @@ fn handle_code_routes(
     }
 
     send_json(stream, "404 Not Found", r#"{"error":"unknown /api/code endpoint"}"#)
+}
+
+// ============================================================================
+// FastQwen PC Computer Use (/api/pc/run, /api/pc/screen/:name)
+// ============================================================================
+struct VisionDaemon {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+static VISION_DAEMON: OnceLock<Mutex<Option<VisionDaemon>>> = OnceLock::new();
+
+fn encode_vis_fast(eng: &mut Qwen4Engine, img_path: &Path, vis_path: &Path) -> Result<Vec<Vec<f32>>> {
+    let Some(mmproj) = eng.mmproj_path.clone() else {
+        anyhow::bail!("mmproj-Qwen4-35B-A3B-F16.gguf not found beside model");
+    };
+    eng.suspend_expert_cache_vram()?;
+    let daemon_cell = VISION_DAEMON.get_or_init(|| Mutex::new(None));
+    let mut daemon_ok = false;
+    if let Ok(mut guard) = daemon_cell.lock() {
+        if guard.is_none() {
+            if let Ok(mut child) = std::process::Command::new("python")
+                .args(["-u", "tools/vision_encode.py", "--daemon", &mmproj])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
+                    let mut reader = BufReader::new(stdout);
+                    let mut ready_line = String::new();
+                    if reader.read_line(&mut ready_line).is_ok() && ready_line.starts_with("READY") {
+                        *guard = Some(VisionDaemon { child, stdin, stdout: reader });
+                    } else {
+                        let _ = child.kill();
+                    }
+                }
+            }
+        }
+        if let Some(ref mut d) = *guard {
+            let req_line = format!("{}\t{}\n", img_path.to_string_lossy(), vis_path.to_string_lossy());
+            let mut resp_line = String::new();
+            if d.stdin.write_all(req_line.as_bytes()).is_ok()
+                && d.stdin.flush().is_ok()
+                && d.stdout.read_line(&mut resp_line).is_ok()
+                && resp_line.starts_with("OK")
+            {
+                daemon_ok = true;
+            } else {
+                let _ = d.child.kill();
+                *guard = None;
+            }
+        }
+    }
+    if !daemon_ok {
+        let out = std::process::Command::new("python")
+            .args([
+                "tools/vision_encode.py",
+                &mmproj,
+                &img_path.to_string_lossy(),
+                &vis_path.to_string_lossy(),
+            ])
+            .output()?;
+        if !out.status.success() {
+            let _ = eng.resume_expert_cache_vram();
+            anyhow::bail!("vision_encode.py failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+    }
+    let _ = eng.resume_expert_cache_vram();
+
+    let raw = fs::read(vis_path)?;
+    if raw.len() < 8 {
+        anyhow::bail!("corrupt .vis output");
+    }
+    let n_vis = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let dim = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    if dim != eng.cfg.n_embd || raw.len() < 8 + n_vis * dim * 4 {
+        anyhow::bail!("vision embedding dim mismatch ({} vs {})", dim, eng.cfg.n_embd);
+    }
+    let mut vecs = Vec::with_capacity(n_vis);
+    let mut off = 8usize;
+    for _ in 0..n_vis {
+        let mut v = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            v.push(f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]));
+            off += 4;
+        }
+        vecs.push(v);
+    }
+    Ok(vecs)
+}
+
+#[derive(Deserialize, Default)]
+struct PcRunReq {
+    #[serde(default)]
+    task: String,
+    #[serde(default)]
+    max_steps: Option<usize>,
+    #[serde(default)]
+    thinking: Option<bool>,
+    #[serde(default)]
+    history: Vec<PcStepHistory>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pc_routes(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    stream: &mut TcpStream,
+    eng: &mut Qwen4Engine,
+    mut mtp_head: Option<&mut MtpHead>,
+    tok: &QwenTokenizer,
+    draft_k: usize,
+) -> Result<()> {
+    if method == "GET" {
+        if let Some(raw_name) = path.strip_prefix("/api/pc/screen/") {
+            let clean = decode_url_seg(raw_name);
+            if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+                return send_json(stream, "400 Bad Request", r#"{"error":"invalid screen name"}"#);
+            }
+            let fp = Path::new("fq_pc_logs").join(&clean);
+            if let Ok(bytes) = fs::read(&fp) {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(hdr.as_bytes())?;
+                stream.write_all(&bytes)?;
+                stream.flush()?;
+                return Ok(());
+            }
+            return send_json(stream, "404 Not Found", r#"{"error":"screen not found"}"#);
+        }
+    }
+
+    if method == "POST" && path == "/api/pc/run" {
+        let req: PcRunReq = serde_json::from_slice(body)?;
+        let task = req.task.trim().to_string();
+        if task.is_empty() {
+            return send_json(stream, "400 Bad Request", r#"{"error":"task is empty"}"#);
+        }
+        let max_steps = req.max_steps.unwrap_or(20).clamp(1, 40);
+        let thinking = req.thinking.unwrap_or(false);
+        let mut history = req.history;
+        let start_step = history.len() + 1;
+
+        let pc_dir = Path::new("fq_pc_logs");
+        fs::create_dir_all(pc_dir)?;
+
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        stream.write_all(hdr.as_bytes())?;
+
+        append_pc_log(&format!(
+            "RUN_START task=\"{}\" max_steps={} thinking={} resume_from={}",
+            task.chars().take(120).collect::<String>().replace('\n', " "),
+            max_steps,
+            thinking,
+            start_step
+        ));
+
+        let max_ctx = eng.cfg.max_ctx;
+        let mut final_summary = String::new();
+        let mut failsafe_triggered = false;
+
+        for idx in 0..max_steps {
+            let step = start_step + idx;
+            let t_step = Instant::now();
+            let png_name = format!("screen_step_{}.png", step);
+            let png_path = pc_dir.join(&png_name);
+            let meta_path = pc_dir.join(format!("meta_step_{}.json", step));
+            let vis_path = pc_dir.join(format!("vis_step_{}.vis", step));
+            let screen_url = format!("/api/pc/screen/{}?t={}", png_name, now_unix_ms());
+
+            // 1. Capture screen + Set-of-Mark UIA elements
+            let t_cap = Instant::now();
+            let cap_out = std::process::Command::new("python")
+                .args([
+                    "tools/pc_use.py",
+                    "capture",
+                    &png_path.to_string_lossy(),
+                    &meta_path.to_string_lossy(),
+                ])
+                .output();
+            let cap_ms = t_cap.elapsed().as_millis() as u64;
+            let meta: PcCaptureMeta = match cap_out {
+                Ok(o) if o.status.success() => fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(PcCaptureMeta {
+                        screen_w: 1920,
+                        screen_h: 1080,
+                        active_window: String::new(),
+                        elements: Vec::new(),
+                    }),
+                Ok(o) => {
+                    let msg = format!("capture failed: {}", String::from_utf8_lossy(&o.stderr));
+                    append_pc_log(&format!("STEP {} ERROR {}", step, msg));
+                    let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
+                    return Ok(());
+                }
+                Err(e) => {
+                    let msg = format!("capture spawn error: {}", e);
+                    append_pc_log(&format!("STEP {} ERROR {}", step, msg));
+                    let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
+                    return Ok(());
+                }
+            };
+
+            if !send_sse_event(
+                stream,
+                "step_screen",
+                &serde_json::json!({
+                    "step": step,
+                    "screen_url": screen_url,
+                    "active_window": meta.active_window,
+                    "elem_count": meta.elements.len(),
+                })
+                .to_string(),
+            ) {
+                append_pc_log(&format!("STEP {} ABORTED by client", step));
+                return Ok(());
+            }
+
+            // 2. Encode screenshot via persistent VisionDaemon
+            let t_vis = Instant::now();
+            let vis_vecs = match encode_vis_fast(eng, &png_path, &vis_path) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("vision encode failed: {}", e);
+                    append_pc_log(&format!("STEP {} ERROR {}", step, msg));
+                    let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
+                    return Ok(());
+                }
+            };
+            let vis_ms = t_vis.elapsed().as_millis() as u64;
+
+            // 3. Build Sliding-Vision prompt (ONLY 1 fresh screenshot!) & run Qwen 4
+            let prompt_str = build_pc_step_prompt(&task, &history, &meta, vis_vecs.len(), thinking);
+            let prompt_ids = tok.encode(&prompt_str, false);
+            let limit = max_ctx.saturating_sub(256);
+            let prompt_slice = if prompt_ids.len() > limit {
+                &prompt_ids[prompt_ids.len() - limit..]
+            } else {
+                &prompt_ids[..]
+            };
+
+            eng.vis_overrides.clear();
+            if let Some(&pad_id) = tok.token_to_id.get("<|image_pad|>") {
+                let mut vi = 0usize;
+                for (pos_idx, &tid) in prompt_slice.iter().enumerate() {
+                    if tid == pad_id && vi < vis_vecs.len() {
+                        eng.vis_overrides.insert(pos_idx, vis_vecs[vi].clone());
+                        vi += 1;
+                    }
+                }
+                eng.invalidate_prefix_cache();
+            }
+
+            let t_pf = Instant::now();
+            let (next_tok, _) = eng.prefill_cached_with_prefix_save(prompt_slice, mtp_head.as_deref_mut(), None)?;
+            eng.vis_overrides.clear();
+            let pf_ms = t_pf.elapsed().as_millis() as u64;
+
+            let mut utf8_buf: Vec<u8> = Vec::new();
+            let mut raw_out = String::new();
+            let mut in_thought = thinking;
+            let t_dec = Instant::now();
+            let max_gen = 1024usize.min(max_ctx.saturating_sub(prompt_slice.len() + 2));
+            let (gen_toks, _) = run_generation_loop(
+                eng,
+                mtp_head.as_deref_mut(),
+                tok,
+                next_tok,
+                prompt_slice.len(),
+                max_gen,
+                max_ctx,
+                0.20,
+                10,
+                0.20,
+                draft_k,
+                if thinking { Some(512) } else { None },
+                |tid, _, _| {
+                    if tid == tok.think_start_id {
+                        in_thought = true;
+                        return true;
+                    }
+                    if tid == tok.think_end_id {
+                        in_thought = false;
+                        utf8_buf.clear();
+                        return true;
+                    }
+                    utf8_buf.extend_from_slice(&tok.decode_token_bytes(tid));
+                    if let Ok(s) = std::str::from_utf8(&utf8_buf) {
+                        if !in_thought {
+                            raw_out.push_str(s);
+                        }
+                        utf8_buf.clear();
+                    }
+                    true
+                },
+            );
+            let dec_ms = t_dec.elapsed().as_millis() as u64;
+
+            let decision = match parse_pc_decision(&raw_out) {
+                Ok(d) => d,
+                Err(e) => {
+                    append_pc_log(&format!(
+                        "STEP {} PARSE_ERR {} raw=\"{}\"",
+                        step,
+                        e,
+                        raw_out.chars().take(200).collect::<String>().replace('\n', " ")
+                    ));
+                    history.push(PcStepHistory {
+                        step,
+                        active_window: meta.active_window.clone(),
+                        thought: format!("JSON parse error: {}", e),
+                        action_log: vec!["invalid JSON response".to_string()],
+                    });
+                    continue;
+                }
+            };
+
+            if let Some(ref reason) = decision.pause_for_user {
+                if !reason.trim().is_empty() {
+                    append_pc_log(&format!("STEP {} PAUSE_FOR_USER reason=\"{}\"", step, reason));
+                    let _ = send_sse_event(
+                        stream,
+                        "pause",
+                        &serde_json::json!({
+                            "step": step,
+                            "reason": reason,
+                            "screen_url": screen_url,
+                        })
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+            }
+
+            if decision.done {
+                final_summary = if decision.summary.trim().is_empty() {
+                    decision.thought.clone()
+                } else {
+                    decision.summary.clone()
+                };
+                append_pc_log(&format!(
+                    "STEP {} DONE cap={}ms vis={}ms pf={}ms dec={}ms gen={} summary=\"{}\"",
+                    step, cap_ms, vis_ms, pf_ms, dec_ms, gen_toks, final_summary
+                ));
+                let _ = send_sse_event(
+                    stream,
+                    "step_done",
+                    &serde_json::json!({
+                        "step": step,
+                        "screen_url": screen_url,
+                        "active_window": meta.active_window,
+                        "thought": decision.thought,
+                        "actions": ["Готово"],
+                        "elapsed_ms": t_step.elapsed().as_millis() as u64,
+                        "ok": true,
+                    })
+                    .to_string(),
+                );
+                break;
+            }
+
+            // 4. Execute batch of actions via tools/pc_use.py act
+            let t_act = Instant::now();
+            let act_json_path = pc_dir.join(format!("act_step_{}.json", step));
+            let _ = fs::write(&act_json_path, serde_json::to_string(&decision.actions)?);
+            let act_out = std::process::Command::new("python")
+                .args([
+                    "tools/pc_use.py",
+                    "act",
+                    &meta_path.to_string_lossy(),
+                    &act_json_path.to_string_lossy(),
+                ])
+                .output();
+            let act_ms = t_act.elapsed().as_millis() as u64;
+
+            let (act_ok, act_log) = match act_out {
+                Ok(o) => {
+                    let txt = String::from_utf8_lossy(&o.stdout).to_string();
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if v.get("failsafe").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            failsafe_triggered = true;
+                        }
+                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(o.status.success());
+                        let logs: Vec<String> = v
+                            .get("log")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| arr.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        (ok, logs)
+                    } else {
+                        (o.status.success(), vec![txt.trim().to_string()])
+                    }
+                }
+                Err(e) => (false, vec![format!("act error: {}", e)]),
+            };
+
+            append_pc_log(&format!(
+                "STEP {} cap={}ms vis={}ms pf={}ms dec={}ms({}) act={}ms ok={} failsafe={} actions={:?}",
+                step, cap_ms, vis_ms, pf_ms, dec_ms, gen_toks, act_ms, act_ok, failsafe_triggered, act_log
+            ));
+
+            history.push(PcStepHistory {
+                step,
+                active_window: meta.active_window.clone(),
+                thought: decision.thought.clone(),
+                action_log: act_log.clone(),
+            });
+
+            if !send_sse_event(
+                stream,
+                "step_done",
+                &serde_json::json!({
+                    "step": step,
+                    "screen_url": screen_url,
+                    "active_window": meta.active_window,
+                    "thought": decision.thought,
+                    "actions": act_log,
+                    "elapsed_ms": t_step.elapsed().as_millis() as u64,
+                    "ok": act_ok,
+                })
+                .to_string(),
+            ) {
+                append_pc_log(&format!("STEP {} ABORTED by client", step));
+                return Ok(());
+            }
+
+            if failsafe_triggered {
+                final_summary = "Аварийный стоп: мышка переведена в угол (0, 0).".to_string();
+                break;
+            }
+        }
+
+        let _ = send_sse_event(
+            stream,
+            "done",
+            &serde_json::json!({
+                "summary": if final_summary.is_empty() { "Лимит шагов достигнут.".to_string() } else { final_summary },
+                "steps": history.len(),
+                "failsafe": failsafe_triggered,
+            })
+            .to_string(),
+        );
+        return Ok(());
+    }
+
+    send_json(stream, "404 Not Found", r#"{"error":"unknown /api/pc endpoint"}"#)
 }
 
 #[cfg(test)]

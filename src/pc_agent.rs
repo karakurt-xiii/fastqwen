@@ -1,0 +1,368 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const IM_START: &str = concat!("<|im_", "start|>");
+const IM_END: &str = concat!("<|im_", "end|>");
+const THINK_OPEN: &str = concat!("<", "think>");
+const THINK_CLOSE: &str = concat!("</", "think>");
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PcElement {
+    pub id: usize,
+    pub name: String,
+    pub role: String,
+    pub cx: i32,
+    pub cy: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PcCaptureMeta {
+    pub screen_w: i32,
+    pub screen_h: i32,
+    #[serde(default)]
+    pub active_window: String,
+    #[serde(default)]
+    pub elements: Vec<PcElement>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PcDecision {
+    #[serde(default)]
+    pub thought: String,
+    #[serde(default)]
+    pub actions: Vec<Value>,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub pause_for_user: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PcStepHistory {
+    pub step: usize,
+    pub active_window: String,
+    pub thought: String,
+    pub action_log: Vec<String>,
+}
+
+// ── System prompt ────────────────────────────────────────────────────────────
+
+pub fn pc_system_prompt() -> &'static str {
+    "You are Qwen 4 Computer Use — a visual agent that controls a Windows PC.\n\
+     \n\
+     You see a live annotated screenshot with Set-of-Mark numbered badges [1]..[N] \
+     overlaid on interactive elements, plus a compact element list.\n\
+     \n\
+     RESPONSE FORMAT — return ONLY a single valid JSON object, no markdown, no prose:\n\
+     {\"thought\": \"short Russian note\", \"actions\": [...], \"done\": false, \
+     \"summary\": \"\", \"pause_for_user\": null}\n\
+     \n\
+     ACTIONS (batch 1–5 per turn):\n\
+     • click(id)          — click numbered element\n\
+     • double_click(id)   — double-click element\n\
+     • right_click(id)    — right-click element\n\
+     • click_xy(x, y)     — click at coordinates 0..1000 (for unlabeled/canvas areas)\n\
+     • type(text)         — type text into focused field\n\
+     • key(key)           — press a single key\n\
+     • hotkey(keys)       — press key combo, e.g. \"ctrl+c\"\n\
+     • scroll(direction)  — scroll up/down\n\
+     • open_url(url)      — open URL in browser\n\
+     • open_app(name)     — launch application\n\
+     • wait(ms)           — wait milliseconds\n\
+     • write_note(text)   — write a note for the user\n\
+     \n\
+     RULES:\n\
+     • Use click(id) for numbered elements; click_xy(x,y) for unlabeled areas.\n\
+     • If a login screen, 2FA, QR code, or CAPTCHA appears — NEVER guess passwords \
+     or CAPTCHAs. Set \"pause_for_user\": \"Опиши что нужно сделать пользователю\" \
+     and \"actions\": [].\n\
+     • When the goal is achieved, set \"done\": true and write a concise \"summary\".\n\
+     • Keep \"thought\" brief (one sentence in Russian)."
+}
+
+// ── Prompt builder ───────────────────────────────────────────────────────────
+
+pub fn build_pc_step_prompt(
+    task: &str,
+    history: &[PcStepHistory],
+    meta: &PcCaptureMeta,
+    n_vis_tokens: usize,
+    thinking: bool,
+) -> String {
+    let mut p = String::with_capacity(4096);
+
+    // System turn
+    p.push_str(IM_START);
+    p.push_str("system\n");
+    p.push_str(pc_system_prompt());
+    p.push_str(IM_END);
+    p.push('\n');
+
+    // User turn: task + compact history + current screenshot
+    p.push_str(IM_START);
+    p.push_str("user\n");
+    p.push_str("Задача: ");
+    p.push_str(task);
+    p.push('\n');
+
+    // Compact history — 1-line summaries, no vision tokens
+    if !history.is_empty() {
+        p.push_str("\n--- История шагов ---\n");
+        for h in history {
+            p.push_str(&format!(
+                "Шаг {}: окно=\"{}\" думал: \"{}\" действия: [{}]\n",
+                h.step,
+                h.active_window,
+                h.thought,
+                h.action_log.join(", ")
+            ));
+        }
+        p.push_str("--- Конец истории ---\n");
+    }
+
+    // Current step: vision block (Sliding Vision — only this step has image tokens)
+    p.push('\n');
+    p.push_str(&"<|vision_start|>".repeat(1));
+    for _ in 0..n_vis_tokens {
+        p.push_str("<|image|>");
+    }
+    p.push_str("<|vision_end|>");
+    p.push('\n');
+
+    // Element list (up to 50)
+    p.push_str(&format!(
+        "Активное окно: {}\n",
+        meta.active_window
+    ));
+    p.push_str(&format!(
+        "Разрешение: {}x{}\n",
+        meta.screen_w, meta.screen_h
+    ));
+    p.push_str("Элементы:\n");
+    for el in meta.elements.iter().take(50) {
+        p.push_str(&format!(
+            "[{}] {}: {}\n",
+            el.id, el.name, el.role
+        ));
+    }
+    p.push_str(IM_END);
+    p.push('\n');
+
+    // Assistant turn opener
+    p.push_str(IM_START);
+    p.push_str("assistant\n");
+    p.push_str(THINK_OPEN);
+    p.push('\n');
+    if !thinking {
+        p.push('\n');
+        p.push_str(THINK_CLOSE);
+        p.push('\n');
+        p.push('\n');
+    }
+
+    p
+}
+
+// ── Decision parser ──────────────────────────────────────────────────────────
+
+pub fn parse_pc_decision(raw: &str) -> Result<PcDecision> {
+    let trimmed = raw.trim();
+
+    // Strip markdown code fences if present
+    let stripped = if trimmed.starts_with("```") {
+        let mut lines = trimmed.lines();
+        // skip opening fence (```json or ```)
+        lines.next();
+        let body: Vec<&str> = lines.collect();
+        // remove closing fence if present
+        let body = if body.last().map_or(false, |l| l.trim() == "```") {
+            &body[..body.len() - 1]
+        } else {
+            &body[..]
+        };
+        body.join("\n")
+    } else {
+        trimmed.to_string()
+    };
+
+    // Extract first balanced {...} JSON object
+    let json_str = extract_first_json_object(&stripped)
+        .context("no JSON object found in model output")?;
+
+    let decision: PcDecision =
+        serde_json::from_str(&json_str).context("failed to deserialize PcDecision")?;
+
+    Ok(decision)
+}
+
+fn extract_first_json_object(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape_next = false;
+
+    for i in start..bytes.len() {
+        let b = bytes[i];
+        if escape_next {
+            escape_next = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_string => escape_next = true,
+            b'"' => in_string = !in_string,
+            b'{' if !in_string => depth += 1,
+            b'}' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(s[start..=i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// ── Logging ──────────────────────────────────────────────────────────────────
+
+pub fn append_pc_log(line: &str) {
+    let dir = Path::new("fq_pc_logs");
+    if !dir.exists() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let path = dir.join("pc_agent.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(f, "[{}] {}", ts, line);
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_plain_json() {
+        let raw = r#"{"thought": "кликаю кнопку", "actions": [{"type":"click","id":1}], "done": false, "summary": "", "pause_for_user": null}"#;
+        let d = parse_pc_decision(raw).unwrap();
+        assert_eq!(d.thought, "кликаю кнопку");
+        assert_eq!(d.actions.len(), 1);
+        assert!(!d.done);
+        assert!(d.pause_for_user.is_none());
+    }
+
+    #[test]
+    fn test_parse_fenced_json() {
+        let raw = "```json\n{\"thought\": \"тест\", \"actions\": [], \"done\": true, \"summary\": \"готово\", \"pause_for_user\": null}\n```";
+        let d = parse_pc_decision(raw).unwrap();
+        assert_eq!(d.thought, "тест");
+        assert!(d.done);
+        assert_eq!(d.summary, "готово");
+    }
+
+    #[test]
+    fn test_parse_pause_for_user() {
+        let raw = r#"{"thought": "нужен логин", "actions": [], "done": false, "summary": "", "pause_for_user": "Введите логин и пароль"}"#;
+        let d = parse_pc_decision(raw).unwrap();
+        assert_eq!(d.pause_for_user.as_deref(), Some("Введите логин и пароль"));
+        assert!(d.actions.is_empty());
+    }
+
+    #[test]
+    fn test_build_prompt_vis_tokens() {
+        let meta = PcCaptureMeta {
+            screen_w: 1920,
+            screen_h: 1080,
+            active_window: "Блокнот".into(),
+            elements: vec![PcElement {
+                id: 1,
+                name: "Кнопка".into(),
+                role: "Button".into(),
+                cx: 100,
+                cy: 200,
+            }],
+        };
+        let n = 5;
+        let prompt = build_pc_step_prompt("открой файл", &[], &meta, n, true);
+
+        // Count exact number of <|image|> tokens
+        let count = prompt.matches("<|image|>").count();
+        assert_eq!(count, n, "expected {} image tokens, got {}", n, count);
+
+        // Verify vision block structure
+        assert!(prompt.contains("<|vision_start|>"));
+        assert!(prompt.contains("<|vision_end|>"));
+    }
+
+    #[test]
+    fn test_build_prompt_compact_history() {
+        let meta = PcCaptureMeta {
+            screen_w: 1920,
+            screen_h: 1080,
+            active_window: "Проводник".into(),
+            elements: vec![],
+        };
+        let history = vec![
+            PcStepHistory {
+                step: 1,
+                active_window: "Блокнот".into(),
+                thought: "открыл меню".into(),
+                action_log: vec!["click(3)".into()],
+            },
+            PcStepHistory {
+                step: 2,
+                active_window: "Блокнот".into(),
+                thought: "выбрал файл".into(),
+                action_log: vec!["click(7)".into(), "type(text)".into()],
+            },
+        ];
+        let prompt = build_pc_step_prompt("сохрани файл", &history, &meta, 3, false);
+
+        // History lines should be compact (1-line each)
+        assert!(prompt.contains("Шаг 1: окно=\"Блокнот\""));
+        assert!(prompt.contains("Шаг 2: окно=\"Блокнот\""));
+
+        // Non-thinking mode should have empty think block
+        assert!(prompt.contains(THINK_OPEN));
+        assert!(prompt.contains(THINK_CLOSE));
+
+        // Only current step has vision tokens
+        let count = prompt.matches("<|image|>").count();
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn test_build_prompt_thinking_mode() {
+        let meta = PcCaptureMeta {
+            screen_w: 800,
+            screen_h: 600,
+            active_window: "".into(),
+            elements: vec![],
+        };
+        let prompt_think = build_pc_step_prompt("тест", &[], &meta, 2, true);
+        let prompt_no_think = build_pc_step_prompt("тест", &[], &meta, 2, false);
+
+        // Thinking mode: ends with THINK_OPEN and no THINK_CLOSE
+        assert!(prompt_think.ends_with(&format!("{}\n", THINK_OPEN)));
+        assert!(!prompt_think.contains(THINK_CLOSE));
+
+        // Non-thinking mode: has both open and close
+        assert!(prompt_no_think.contains(THINK_OPEN));
+        assert!(prompt_no_think.contains(THINK_CLOSE));
+    }
+}

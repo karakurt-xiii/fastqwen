@@ -8,6 +8,7 @@ import { CommandDeck, type AttachedImage } from './components/CommandDeck';
 import { FgMarkIcon } from './components/Icons';
 import { MemoryRack } from './components/MemoryRack';
 import { MessageRow, StreamingMessageRow } from './components/MessageRow';
+import { PcWorkspace } from './components/PcWorkspace';
 import { TelemetryBar } from './components/TelemetryBar';
 import { clearMobileDraft, compressImageFile, loadMobileDraft, saveMobileDraft } from './utils/image';
 import type {
@@ -31,7 +32,7 @@ const STARTER_PROMPTS = [
 ];
 
 export function App() {
-  const [workspaceTab, setWorkspaceTab] = useState<'chat' | 'code'>('chat');
+  const [workspaceTab, setWorkspaceTab] = useState<'chat' | 'code' | 'pc'>('chat');
   const [chats, setChats] = useState<ChatSummaryItem[]>([]);
   const [session, setSession] = useState<ChatSession | null>(null);
   const [activeTokens, setActiveTokens] = useState(0);
@@ -1089,6 +1090,8 @@ export function App() {
 
         {workspaceTab === 'code' ? (
           <CodeWorkspace onToast={showToast} onLiveTokS={setLiveTokS} />
+        ) : workspaceTab === 'pc' ? (
+          <PcWorkspace onToast={showToast} />
         ) : (
         <>
 

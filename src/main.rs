@@ -9,6 +9,7 @@ mod engram;
 mod ffi;
 mod gguf;
 mod mtp;
+mod pc_agent;
 mod pld;
 mod rag;
 mod rp;
