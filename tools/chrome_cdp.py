@@ -145,7 +145,31 @@ JS_SNAPSHOT = r"""(maxRefs) => {
     totalChars += txt.length + 1;
     if (totalChars >= 1000) break;
   }
-  const bodyPreview = bodyLines.join('\n').slice(0, 1000);
+  // Append visible external / phone / messenger links (universal for maps, search engines, directories, profiles)
+  const extLinks = [];
+  const seenHref = new Set();
+  const hostNow = (location.hostname || '').replace(/^www\./, '');
+  for (const a of document.querySelectorAll('a[href]')) {
+    const href = a.href || '';
+    if (!href || seenHref.has(href)) continue;
+    const isTel = href.startsWith('tel:') || href.startsWith('mailto:');
+    let isExt = false;
+    if (!isTel && href.startsWith('http')) {
+      try {
+        const h = new URL(href).hostname.replace(/^www\./, '');
+        if (h && h !== hostNow && !h.endsWith('.' + hostNow)) isExt = true;
+      } catch {}
+    }
+    if (!isTel && !isExt) continue;
+    const r = a.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    seenHref.add(href);
+    const lbl = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+    extLinks.push((lbl ? lbl + ': ' : '') + href.slice(0, 72));
+    if (extLinks.length >= 12) break;
+  }
+  const linksBlock = extLinks.length ? ('\n[Ссылки на экране]:\n' + extLinks.join('\n')) : '';
+  const bodyPreview = (bodyLines.join('\n').slice(0, 720) + linksBlock).slice(0, 1200);
 
   return {
     url: location.href,
