@@ -168,16 +168,22 @@ def cmd_act(elements_json, actions_json):
     else:
         actions = json.loads(actions_json)
         
+    KNOWN_ACTIONS = {
+        "click", "double_click", "right_click", "click_xy",
+        "type", "key", "hotkey", "scroll",
+        "open_url", "open_app", "wait", "write_note",
+    }
     log = []
     try:
         for raw_act in actions:
             if not isinstance(raw_act, dict):
                 continue
             action = dict(raw_act)
-            t = action.get("type") or action.get("action")
-            # Support shorthand forms like {"open_url": "https://..."}, {"click": 2}, {"wait": 2000}
+            raw_t = action.get("type") or action.get("action")
+            t = raw_t if (isinstance(raw_t, str) and raw_t in KNOWN_ACTIONS) else None
+            # Support shorthand forms like {"open_url": "https://..."}, {"type": "кофейня Косшы"}, {"click": 2}, {"wait": 2000}
             if not t:
-                for k in ("click", "double_click", "right_click", "click_xy", "type", "key", "hotkey", "scroll", "open_url", "open_app", "wait", "write_note"):
+                for k in KNOWN_ACTIONS:
                     if k in action:
                         t = k
                         val = action[k]
