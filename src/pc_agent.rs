@@ -93,6 +93,70 @@ pub fn pc_system_prompt() -> &'static str {
 
 // ── Prompt builder ───────────────────────────────────────────────────────────
 
+pub fn pc_text_system_prompt() -> &'static str {
+    "You are FastQwen PC — an intelligent Windows automation brain (Qwen 4 35B) paired with a fast visual grounding eye (Holo-3.1-4B).\n\
+On every step you receive a concise text report of what is currently on the user's screen.\n\
+Respond with ONLY a single valid JSON object (no markdown, no prose):\n\
+{\"thought\": \"краткая мысль по-русски\", \"actions\": [...], \"done\": false, \"summary\": \"\", \"pause_for_user\": null}\n\
+Available actions (you can batch 1-4 actions per step!):\n\
+- {\"type\": \"click_target\", \"target\": \"точное описание кнопки/поля на экране, например: поле поиска в 2ГИС\"}\n\
+- {\"type\": \"type\", \"text\": \"текст для ввода\", \"enter\": true}\n\
+- {\"type\": \"key\", \"key\": \"enter\"}\n\
+- {\"type\": \"hotkey\", \"keys\": [\"ctrl\", \"l\"]}\n\
+- {\"type\": \"scroll\", \"dir\": \"down\", \"amount\": 600}\n\
+- {\"type\": \"open_url\", \"url\": \"https://2gis.kz\"}\n\
+- {\"type\": \"open_app\", \"app\": \"notepad\"}\n\
+- {\"type\": \"wait\", \"sec\": 1.5}\n\
+- {\"type\": \"write_note\", \"path\": \"Desktop/notes.md\", \"content\": \"...\", \"append\": false}\n\
+Rules:\n\
+- To click any UI element, ALWAYS use `click_target` with a clear visual description (Holo-3.1-4B will ground it to exact pixels!).\n\
+- To save notes/results to a file, ALWAYS use `write_note` directly (never right-click Desktop!).\n\
+- If a login form, 2FA, QR code, or CAPTCHA blocks progress, set `\"pause_for_user\": \"Что нужно сделать\"` and `\"actions\": []`.\n\
+- When the user's goal is achieved, set `\"done\": true` and write a clear Russian `\"summary\"`."
+}
+
+pub fn build_pc_text_step_prompt(
+    task: &str,
+    history: &[PcStepHistory],
+    active_window: &str,
+    screen_desc: &str,
+    thinking: bool,
+) -> String {
+    let mut prompt = format!(
+        "{}system\n{}{}\n",
+        IM_START,
+        pc_text_system_prompt(),
+        IM_END
+    );
+    prompt.push_str(&format!("{}user\nЗадача: {}\n", IM_START, task));
+    if !history.is_empty() {
+        prompt.push_str("\nИстория шагов:\n");
+        let start = history.len().saturating_sub(12);
+        for h in &history[start..] {
+            prompt.push_str(&format!(
+                "Шаг {}: окно=\"{}\" | {} | действия: {}\n",
+                h.step,
+                h.active_window,
+                h.thought,
+                h.action_log.join(", ")
+            ));
+        }
+    }
+    prompt.push_str(&format!(
+        "\nТекущее окно: {}\nЧто сейчас на экране (от Holo-3.1-4B):\n{}\n{}\n",
+        active_window, screen_desc, IM_END
+    ));
+    if thinking {
+        prompt.push_str(&format!("{}assistant\n{}\n", IM_START, THINK_OPEN));
+    } else {
+        prompt.push_str(&format!(
+            "{}assistant\n{}\n\n{}\n\n",
+            IM_START, THINK_OPEN, THINK_CLOSE
+        ));
+    }
+    prompt
+}
+
 pub fn build_pc_step_prompt(
     task: &str,
     history: &[PcStepHistory],

@@ -10,7 +10,8 @@ use crate::code_wiki::{
 };
 use crate::engine::Qwen4Engine;
 use crate::pc_agent::{
-    append_pc_log, build_pc_step_prompt, parse_pc_decision, PcCaptureMeta, PcStepHistory,
+    append_pc_log, build_pc_step_prompt, build_pc_text_step_prompt, parse_pc_decision,
+    PcCaptureMeta, PcStepHistory,
 };
 use crate::ffi::fg_cuda_mem_info;
 use crate::mtp::MtpHead;
@@ -4048,6 +4049,87 @@ fn encode_vis_fast(eng: &mut Qwen4Engine, img_path: &Path, vis_path: &Path) -> R
     Ok(vecs)
 }
 
+struct HoloServerGuard {
+    child: std::process::Child,
+}
+
+impl Drop for HoloServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn find_holo_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let home = std::env::var("USERPROFILE").ok()?;
+    let model_dir = PathBuf::from(&home)
+        .join(".lmstudio")
+        .join("models")
+        .join("Hcompany")
+        .join("Holo-3.1-4B-GGUF");
+    let gguf = model_dir.join("Holo-3.1-4B.Q4_K_M.gguf");
+    let mmproj = model_dir.join("Holo-3.1-4B.mmproj-Q8_0.gguf");
+    if !gguf.exists() || !mmproj.exists() {
+        return None;
+    }
+    let backends = PathBuf::from(&home)
+        .join(".lmstudio")
+        .join("extensions")
+        .join("backends");
+    let mut cuda_dirs: Vec<PathBuf> = fs::read_dir(&backends)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.contains("nvidia-cuda12"))
+                    .unwrap_or(false)
+                && p.join("llama-server.exe").exists()
+        })
+        .collect();
+    cuda_dirs.sort();
+    let srv = cuda_dirs.last()?.join("llama-server.exe");
+    Some((srv, gguf, mmproj))
+}
+
+fn start_holo_server() -> Option<HoloServerGuard> {
+    let (srv, gguf, mmproj) = find_holo_paths()?;
+    let child = std::process::Command::new(&srv)
+        .args([
+            "-m",
+            &gguf.to_string_lossy(),
+            "--mmproj",
+            &mmproj.to_string_lossy(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8081",
+            "-ngl",
+            "99",
+            "-c",
+            "4096",
+            "--no-webui",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let guard = HoloServerGuard { child };
+    for _ in 0..45 {
+        if let Ok(resp) = reqwest::blocking::get("http://127.0.0.1:8081/health") {
+            if resp.status().is_success() {
+                return Some(guard);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    drop(guard);
+    None
+}
+
 #[derive(Deserialize, Default)]
 struct PcRunReq {
     #[serde(default)]
@@ -4124,21 +4206,32 @@ fn handle_pc_routes(
         let mut final_summary = String::new();
         let mut failsafe_triggered = false;
 
+        // Launch Holo-3.1-4B fast eyes on CUDA :8081 (pausing Qwen 4 expert VRAM cache cleanly)
+        let _ = eng.suspend_expert_cache_vram();
+        let holo_guard = start_holo_server();
+        let use_holo = holo_guard.is_some();
+        if !use_holo {
+            let _ = eng.resume_expert_cache_vram();
+        }
+        append_pc_log(&format!("HOLO_EYES active={}", use_holo));
+
         for idx in 0..max_steps {
             let step = start_step + idx;
             let t_step = Instant::now();
-            let png_name = format!("screen_step_{}.png", step);
+            let img_ext = if use_holo { "jpg" } else { "png" };
+            let png_name = format!("screen_step_{}.{}", step, img_ext);
             let png_path = pc_dir.join(&png_name);
             let meta_path = pc_dir.join(format!("meta_step_{}.json", step));
             let vis_path = pc_dir.join(format!("vis_step_{}.vis", step));
             let screen_url = format!("/api/pc/screen/{}?t={}", png_name, now_unix_ms());
 
-            // 1. Capture screen + Set-of-Mark UIA elements
+            // 1. Capture screen (fast 1280x720 JPEG when Holo active, else SoM UIA)
             let t_cap = Instant::now();
+            let cap_cmd = if use_holo { "capture-fast" } else { "capture" };
             let cap_out = std::process::Command::new("python")
                 .args([
                     "tools/pc_use.py",
-                    "capture",
+                    cap_cmd,
                     &png_path.to_string_lossy(),
                     &meta_path.to_string_lossy(),
                 ])
@@ -4159,12 +4252,16 @@ fn handle_pc_routes(
                     let msg = format!("capture failed: {}", String::from_utf8_lossy(&o.stderr));
                     append_pc_log(&format!("STEP {} ERROR {}", step, msg));
                     let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
+                    drop(holo_guard);
+                    let _ = eng.resume_expert_cache_vram();
                     return Ok(());
                 }
                 Err(e) => {
                     let msg = format!("capture spawn error: {}", e);
                     append_pc_log(&format!("STEP {} ERROR {}", step, msg));
                     let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
+                    drop(holo_guard);
+                    let _ = eng.resume_expert_cache_vram();
                     return Ok(());
                 }
             };
@@ -4187,24 +4284,43 @@ fn handle_pc_routes(
                 .to_string(),
             ) {
                 append_pc_log(&format!("STEP {} ABORTED by client", step));
+                drop(holo_guard);
+                let _ = eng.resume_expert_cache_vram();
                 return Ok(());
             }
 
-            // 2. Encode screenshot via persistent VisionDaemon
-            let t_vis = Instant::now();
-            let vis_vecs = match encode_vis_fast(eng, &png_path, &vis_path) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = format!("vision encode failed: {}", e);
-                    append_pc_log(&format!("STEP {} ERROR {}", step, msg));
-                    let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
-                    return Ok(());
-                }
+            // 2 & 3. Build prompt: Fast Holo-3.1-4B text eyes OR fallback Qwen4 mmproj
+            let (prompt_str, vis_vecs, vis_ms) = if use_holo {
+                let t_holo = Instant::now();
+                let h_out = std::process::Command::new("python")
+                    .args(["tools/holo_eyes.py", "describe", &png_path.to_string_lossy()])
+                    .output();
+                let h_ms = t_holo.elapsed().as_millis() as u64;
+                let desc = match h_out {
+                    Ok(o) if o.status.success() => serde_json::from_slice::<serde_json::Value>(&o.stdout)
+                        .ok()
+                        .and_then(|v| v.get("description").and_then(|s| s.as_str()).map(String::from))
+                        .unwrap_or_else(|| String::from_utf8_lossy(&o.stdout).trim().to_string()),
+                    _ => "Не удалось описать экран.".to_string(),
+                };
+                let p = build_pc_text_step_prompt(&task, &history, &meta.active_window, &desc, thinking);
+                (p, Vec::new(), h_ms)
+            } else {
+                let t_vis = Instant::now();
+                let vv = match encode_vis_fast(eng, &png_path, &vis_path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = format!("vision encode failed: {}", e);
+                        append_pc_log(&format!("STEP {} ERROR {}", step, msg));
+                        let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": msg }).to_string());
+                        return Ok(());
+                    }
+                };
+                let v_ms = t_vis.elapsed().as_millis() as u64;
+                let p = build_pc_step_prompt(&task, &history, &meta, vv.len(), thinking);
+                (p, vv, v_ms)
             };
-            let vis_ms = t_vis.elapsed().as_millis() as u64;
 
-            // 3. Build Sliding-Vision prompt (ONLY 1 fresh screenshot!) & run Qwen 4
-            let prompt_str = build_pc_step_prompt(&task, &history, &meta, vis_vecs.len(), thinking);
             let prompt_ids = tok.encode(&prompt_str, false);
             let limit = max_ctx.saturating_sub(256);
             let prompt_slice = if prompt_ids.len() > limit {
@@ -4215,21 +4331,32 @@ fn handle_pc_routes(
 
             eng.vis_overrides.clear();
             let mut first_vis_pos: Option<usize> = None;
-            if let Some(&pad_id) = tok.token_to_id.get("<|image_pad|>") {
-                let mut vi = 0usize;
-                for (pos_idx, &tid) in prompt_slice.iter().enumerate() {
-                    if tid == pad_id && vi < vis_vecs.len() {
-                        if first_vis_pos.is_none() {
-                            first_vis_pos = Some(pos_idx);
+            if !vis_vecs.is_empty() {
+                if let Some(&pad_id) = tok.token_to_id.get("<|image_pad|>") {
+                    let mut vi = 0usize;
+                    for (pos_idx, &tid) in prompt_slice.iter().enumerate() {
+                        if tid == pad_id && vi < vis_vecs.len() {
+                            if first_vis_pos.is_none() {
+                                first_vis_pos = Some(pos_idx);
+                            }
+                            eng.vis_overrides.insert(pos_idx, vis_vecs[vi].clone());
+                            vi += 1;
                         }
-                        eng.vis_overrides.insert(pos_idx, vis_vecs[vi].clone());
-                        vi += 1;
                     }
                 }
             }
 
-            // Cache static system prompt prefix (before <|image_pad|>) so every step reuses it!
-            let save_sys_at = first_vis_pos.and_then(|p| align_prefix_tokens_4(p.saturating_sub(4)));
+            // Cache static system prompt prefix so every step reuses it!
+            let sys_end_tok = prompt_slice
+                .iter()
+                .position(|&id| id == tok.im_end_id)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let save_sys_at = if let Some(p) = first_vis_pos {
+                align_prefix_tokens_4(p.saturating_sub(4))
+            } else {
+                align_prefix_tokens_4(sys_end_tok)
+            };
             let t_pf = Instant::now();
             let (next_tok, _) = eng.prefill_cached_with_prefix_save(prompt_slice, mtp_head.as_deref_mut(), save_sys_at)?;
             eng.vis_overrides.clear();
@@ -4303,10 +4430,12 @@ fn handle_pc_routes(
                         &serde_json::json!({
                             "step": step,
                             "reason": reason,
-                            "screen_url": screen_url,
+                            "screen_url": live_screen_src,
                         })
                         .to_string(),
                     );
+                    drop(holo_guard);
+                    let _ = eng.resume_expert_cache_vram();
                     return Ok(());
                 }
             }
@@ -4390,7 +4519,7 @@ fn handle_pc_routes(
                 "step_done",
                 &serde_json::json!({
                     "step": step,
-                    "screen_url": screen_url,
+                    "screen_url": live_screen_src,
                     "active_window": meta.active_window,
                     "thought": decision.thought,
                     "actions": act_log,
@@ -4400,6 +4529,8 @@ fn handle_pc_routes(
                 .to_string(),
             ) {
                 append_pc_log(&format!("STEP {} ABORTED by client", step));
+                drop(holo_guard);
+                let _ = eng.resume_expert_cache_vram();
                 return Ok(());
             }
 
@@ -4408,6 +4539,9 @@ fn handle_pc_routes(
                 break;
             }
         }
+
+        drop(holo_guard);
+        let _ = eng.resume_expert_cache_vram();
 
         let _ = send_sse_event(
             stream,

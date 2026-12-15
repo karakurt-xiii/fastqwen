@@ -153,6 +153,42 @@ def cmd_capture(out_png, out_json):
         
     print(json.dumps({"ok": True, "png": out_png, "json": out_json, "count": len(elements)}))
 
+
+def cmd_capture_fast(out_jpg, out_json):
+    """Fast 1280x720 JPEG capture of active monitor (~80ms, no slow UIA walk)."""
+    fg = auto.GetForegroundControl()
+    with mss.mss() as sct:
+        monitor = pick_active_monitor(sct, fg)
+        mon_left, mon_top = monitor["left"], monitor["top"]
+        sct_img = sct.grab(monitor)
+        img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
+        screen_w, screen_h = img.size
+
+    target_w, target_h = 1280, 720
+    scale = min(target_w / screen_w, target_h / screen_h, 1.0)
+    new_w, new_h = int(screen_w * scale), int(screen_h * scale)
+    img_resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+    img_resized.save(out_jpg, format="JPEG", quality=80)
+
+    import base64, io
+    buf = io.BytesIO()
+    img_resized.save(buf, format="JPEG", quality=72)
+    screen_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    result = {
+        "mon_left": mon_left,
+        "mon_top": mon_top,
+        "screen_w": screen_w,
+        "screen_h": screen_h,
+        "active_window": fg.Name if fg else "",
+        "screen_b64": screen_b64,
+        "img_path": os.path.abspath(out_jpg),
+        "elements": [],
+    }
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False)
+    print(json.dumps({"ok": True, "jpg": out_jpg, "json": out_json}))
+
 def cmd_act(elements_json, actions_json):
     with open(elements_json, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -169,10 +205,11 @@ def cmd_act(elements_json, actions_json):
         actions = json.loads(actions_json)
         
     KNOWN_ACTIONS = {
-        "click", "double_click", "right_click", "click_xy",
+        "click", "double_click", "right_click", "click_xy", "click_target",
         "type", "key", "hotkey", "scroll",
         "open_url", "open_app", "wait", "write_note",
     }
+    img_path = data.get("img_path") or data.get("screen_b64") or ""
     log = []
     try:
         for raw_act in actions:
@@ -181,7 +218,7 @@ def cmd_act(elements_json, actions_json):
             action = dict(raw_act)
             raw_t = action.get("type") or action.get("action")
             t = raw_t if (isinstance(raw_t, str) and raw_t in KNOWN_ACTIONS) else None
-            # Support shorthand forms like {"open_url": "https://..."}, {"type": "кофейня Косшы"}, {"click": 2}, {"wait": 2000}
+            # Support shorthand forms like {"open_url": "https://..."}, {"click_target": "Поиск"}, {"type": "текст"}
             if not t:
                 for k in KNOWN_ACTIONS:
                     if k in action:
@@ -191,6 +228,8 @@ def cmd_act(elements_json, actions_json):
                             action["id"] = val
                         elif k == "click_xy" and isinstance(val, (list, tuple)) and len(val) >= 2:
                             action["x"], action["y"] = val[0], val[1]
+                        elif k == "click_target" and isinstance(val, str):
+                            action["target"] = val
                         elif k == "type" and isinstance(val, str):
                             action["text"] = val
                         elif k == "key" and isinstance(val, str):
@@ -206,7 +245,22 @@ def cmd_act(elements_json, actions_json):
                         elif k == "wait" and isinstance(val, (int, float)):
                             action["sec"] = val / 1000.0 if val > 30 else float(val)
                         break
-            if t == "click":
+            if t == "click_target":
+                tgt = str(action.get("target") or "").strip()
+                if tgt and img_path:
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    import holo_eyes
+                    loc = holo_eyes.cmd_locate(img_path, tgt)
+                    if loc.get("found"):
+                        x = mon_left + int(loc["x"] * screen_w / 1000)
+                        y = mon_top + int(loc["y"] * screen_h / 1000)
+                        pyautogui.click(x, y)
+                        log.append(f"click_target '{tgt[:28]}' -> ({x},{y}) [{loc.get('ms', 0)}ms]")
+                    else:
+                        log.append(f"click_target '{tgt[:28]}' NOT FOUND")
+                else:
+                    log.append("skip click_target: missing target/img")
+            elif t == "click":
                 eid = action.get("id")
                 if eid in el_map:
                     cx, cy = el_map[eid]
@@ -297,6 +351,8 @@ if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "capture":
         cmd_capture(sys.argv[2], sys.argv[3])
+    elif cmd == "capture-fast":
+        cmd_capture_fast(sys.argv[2], sys.argv[3])
     elif cmd == "act":
         cmd_act(sys.argv[2], sys.argv[3])
     else:
