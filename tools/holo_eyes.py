@@ -75,10 +75,9 @@ def cmd_describe(img_arg: str) -> dict:
 def cmd_locate(img_arg: str, target: str) -> dict:
     data_url = image_to_data_url(img_arg)
     prompt = (
-        f"Localize the UI element on screen: \"{target}\".\n"
-        "Reply ONLY with JSON using normalized 0..1000 coordinates: "
-        "{\"found\": true, \"x\": 150, \"y\": 120} "
-        "or {\"found\": false, \"x\": 0, \"y\": 0} if absent."
+        f"Point to the exact center of this UI element on the screenshot: {target}\n"
+        "Use normalized coordinates from 0 to 1000 where (0, 0) is top-left and (1000, 1000) is bottom-right.\n"
+        "Respond ONLY with JSON: {\"x\": <integer>, \"y\": <integer>}."
     )
     raw, ms = call_holo(data_url, prompt, max_tokens=48)
     found = False
@@ -87,16 +86,21 @@ def cmd_locate(img_arg: str, target: str) -> dict:
     if m_obj:
         try:
             obj = json.loads(m_obj.group(0))
-            found = bool(obj.get("found", False))
-            x = int(float(obj.get("x", 0)))
-            y = int(float(obj.get("y", 0)))
-            return {"ok": True, "found": found, "x": max(0, min(1000, x)), "y": max(0, min(1000, y)), "ms": ms, "raw": raw}
+            if "x" in obj and "y" in obj:
+                fx = float(obj["x"])
+                fy = float(obj["y"])
+                if 0 < fx <= 1 and 0 < fy <= 1:
+                    fx *= 1000
+                    fy *= 1000
+                x, y = int(fx), int(fy)
+                found = bool(obj.get("found", True)) and (x > 0 or y > 0)
+                return {"ok": True, "found": found, "x": max(0, min(1000, x)), "y": max(0, min(1000, y)), "ms": ms, "raw": raw}
         except Exception:
             pass
     nums = re.findall(r"\d+(?:\.\d+)?", raw)
     if len(nums) >= 2:
         fx, fy = float(nums[0]), float(nums[1])
-        if 0 <= fx <= 1 and 0 <= fy <= 1:
+        if 0 < fx <= 1 and 0 < fy <= 1:
             fx *= 1000
             fy *= 1000
         if 0 <= fx <= 1000 and 0 <= fy <= 1000 and (fx > 0 or fy > 0):
