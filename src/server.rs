@@ -4385,67 +4385,77 @@ fn handle_pc_routes(
                 }
             }
 
+            // 4. Execute batch of actions BEFORE checking decision.done (model often sends write_file + done:true together!)
+            let mut act_ms = 0u64;
+            let mut act_ok = true;
+            let mut act_log: Vec<String> = Vec::new();
+            if !decision.actions.is_empty() {
+                let t_act = Instant::now();
+                let act_json_path = pc_dir.join(format!("act_step_{}.json", step));
+                let _ = fs::write(&act_json_path, serde_json::to_string(&decision.actions)?);
+                let act_out = std::process::Command::new("python")
+                    .args([
+                        "tools/pc_use.py",
+                        "act",
+                        &meta_path.to_string_lossy(),
+                        &act_json_path.to_string_lossy(),
+                    ])
+                    .output();
+                act_ms = t_act.elapsed().as_millis() as u64;
+
+                let (ok, logs) = match act_out {
+                    Ok(o) => {
+                        let txt = String::from_utf8_lossy(&o.stdout).to_string();
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if v.get("failsafe").and_then(|x| x.as_bool()).unwrap_or(false) {
+                                failsafe_triggered = true;
+                            }
+                            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(o.status.success());
+                            let logs: Vec<String> = v
+                                .get("log")
+                                .and_then(|x| x.as_array())
+                                .map(|arr| arr.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+                                .unwrap_or_default();
+                            (ok, logs)
+                        } else {
+                            (o.status.success(), vec![txt.trim().to_string()])
+                        }
+                    }
+                    Err(e) => (false, vec![format!("act error: {}", e)]),
+                };
+                act_ok = ok;
+                act_log = logs;
+            }
+
             if decision.done {
                 final_summary = if decision.summary.trim().is_empty() {
                     decision.thought.clone()
                 } else {
                     decision.summary.clone()
                 };
+                if act_log.is_empty() {
+                    act_log.push("Готово".to_string());
+                }
                 append_pc_log(&format!(
-                    "STEP {} DONE cap={}ms vis={}ms pf={}ms dec={}ms gen={} summary=\"{}\"",
-                    step, cap_ms, vis_ms, pf_ms, dec_ms, gen_toks, final_summary
+                    "STEP {} DONE cap={}ms vis={}ms pf={}ms dec={}ms({}) act={}ms actions={:?} summary=\"{}\"",
+                    step, cap_ms, vis_ms, pf_ms, dec_ms, gen_toks, act_ms, act_log, final_summary
                 ));
                 let _ = send_sse_event(
                     stream,
                     "step_done",
                     &serde_json::json!({
                         "step": step,
-                        "screen_url": screen_url,
+                        "screen_url": live_screen_src,
                         "active_window": meta.active_window,
                         "thought": decision.thought,
-                        "actions": ["Готово"],
+                        "actions": act_log,
                         "elapsed_ms": t_step.elapsed().as_millis() as u64,
-                        "ok": true,
+                        "ok": act_ok,
                     })
                     .to_string(),
                 );
                 break;
             }
-
-            // 4. Execute batch of actions via tools/pc_use.py act
-            let t_act = Instant::now();
-            let act_json_path = pc_dir.join(format!("act_step_{}.json", step));
-            let _ = fs::write(&act_json_path, serde_json::to_string(&decision.actions)?);
-            let act_out = std::process::Command::new("python")
-                .args([
-                    "tools/pc_use.py",
-                    "act",
-                    &meta_path.to_string_lossy(),
-                    &act_json_path.to_string_lossy(),
-                ])
-                .output();
-            let act_ms = t_act.elapsed().as_millis() as u64;
-
-            let (act_ok, act_log) = match act_out {
-                Ok(o) => {
-                    let txt = String::from_utf8_lossy(&o.stdout).to_string();
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                        if v.get("failsafe").and_then(|x| x.as_bool()).unwrap_or(false) {
-                            failsafe_triggered = true;
-                        }
-                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(o.status.success());
-                        let logs: Vec<String> = v
-                            .get("log")
-                            .and_then(|x| x.as_array())
-                            .map(|arr| arr.iter().filter_map(|i| i.as_str().map(String::from)).collect())
-                            .unwrap_or_default();
-                        (ok, logs)
-                    } else {
-                        (o.status.success(), vec![txt.trim().to_string()])
-                    }
-                }
-                Err(e) => (false, vec![format!("act error: {}", e)]),
-            };
 
             append_pc_log(&format!(
                 "STEP {} cap={}ms vis={}ms pf={}ms dec={}ms({}) act={}ms ok={} failsafe={} actions={:?}",

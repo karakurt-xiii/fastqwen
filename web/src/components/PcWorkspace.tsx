@@ -178,6 +178,7 @@ export const PcWorkspace: React.FC<{ onToast: (msg: string) => void }> = ({
             },
             onDone: (d) => {
               setSummary(d.summary)
+              playAttentionChime()
             },
             onError: (err) => {
               onToast(`Ошибка: ${err.message}`)
